@@ -1,0 +1,562 @@
+pub mod model;
+pub mod parser;
+pub mod serializer;
+
+use std::fs;
+use std::path::Path;
+
+pub use model::{BoardDoc, Card, Column, ColumnItem, Priority};
+pub use parser::{parse_board, parse_inline_metadata, parse_tags_field, validate_due_field};
+pub use serializer::{atomic_write_file, serialize_board};
+
+pub const SAMPLE_BOARD_MD: &str = "\
+---
+title: My BoardDesk
+---
+
+# BoardDesk
+
+<!-- Hand-written comments and frontmatter are preserved on save -->
+
+## Todo
+
+- [ ] Try dragging this card to Doing #welcome !high due:2026-12-31
+  Press Enter or double-click a card to edit notes, tags, priority, and due date.
+  All edits save atomically to this Markdown file.
+- [ ] Press n to create a new card #tips !med
+- [ ] Filter by clicking any #tag pill or pressing Ctrl+F #tips !low
+
+## Doing
+
+- [ ] Explore Vim navigation (h/j/k/l, Shift+H/L, Space) #keyboard !med
+  You can also edit this .md file in Zed, VS Code, or Vim — BoardDesk reloads live.
+
+## Done
+
+- [x] Install BoardDesk #welcome
+";
+
+/// Ensures `path` exists; creates parent directories and writes the sample board if missing.
+pub fn ensure_board_file(path: &Path) -> Result<String, String> {
+    if path.exists() {
+        return fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()));
+    }
+    atomic_write_file(path, SAMPLE_BOARD_MD)?;
+    Ok(SAMPLE_BOARD_MD.to_string())
+}
+
+impl BoardDoc {
+    pub fn add_card(
+        &mut self,
+        col_idx: usize,
+        raw_input: &str,
+        done_auto_check: bool,
+    ) -> Option<u64> {
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() || col_idx >= self.columns.len() {
+            return None;
+        }
+        let (title, tags, priority, due) = parse_inline_metadata(trimmed);
+        let final_title = if title.is_empty() {
+            trimmed.to_string()
+        } else {
+            title
+        };
+        let checked = done_auto_check && self.columns[col_idx].is_done_column();
+        let id = self.alloc_id();
+        let card = Card::new(id, final_title, tags, priority, due, checked);
+
+        let col = &mut self.columns[col_idx];
+        let insert_at = col.append_card_item_index();
+        col.items.insert(insert_at, ColumnItem::Card(card));
+        Some(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_card(
+        &mut self,
+        card_id: u64,
+        title: String,
+        tags: Vec<String>,
+        priority: Option<Priority>,
+        due: Option<String>,
+        notes_text: &str,
+        checked: bool,
+    ) -> bool {
+        let Some(card) = self.card_by_id_mut(card_id) else {
+            return false;
+        };
+        let title_trimmed = title.trim().to_string();
+        if title_trimmed.is_empty() {
+            return false;
+        }
+        let meta_changed = card.title != title_trimmed
+            || card.tags != tags
+            || card.priority != priority
+            || card.due != due;
+        let notes_changed = card.notes_text() != notes_text.replace("\r\n", "\n").trim_end_matches('\n');
+        let checked_changed = card.checked != checked;
+
+        if !meta_changed && !notes_changed && !checked_changed {
+            return false;
+        }
+
+        if meta_changed {
+            card.title = title_trimmed;
+            card.tags = tags;
+            card.priority = priority;
+            card.due = due;
+            card.checked = checked;
+            card.raw_line = None;
+        } else if checked_changed {
+            card.set_checked(checked);
+        }
+
+        if notes_changed {
+            card.set_notes_text(notes_text);
+        }
+        true
+    }
+
+    pub fn toggle_card_checked(&mut self, card_id: u64) -> bool {
+        let Some(card) = self.card_by_id_mut(card_id) else {
+            return false;
+        };
+        let next = !card.checked;
+        card.set_checked(next);
+        true
+    }
+
+    pub fn delete_card(&mut self, card_id: u64) -> bool {
+        for col in &mut self.columns {
+            if let Some(pos) = col
+                .items
+                .iter()
+                .position(|item| matches!(item, ColumnItem::Card(c) if c.id == card_id))
+            {
+                col.items.remove(pos);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves a card to `target_col_idx` at card index `target_card_idx` (or end if `None`).
+    /// Applies Done-column auto-check sync when crossing in/out of a Done column.
+    pub fn move_card(
+        &mut self,
+        card_id: u64,
+        target_col_idx: usize,
+        target_card_idx: Option<usize>,
+        done_auto_check: bool,
+    ) -> bool {
+        if target_col_idx >= self.columns.len() {
+            return false;
+        }
+        let Some((src_col_idx, src_card_idx, _)) = self.find_card(card_id) else {
+            return false;
+        };
+
+        // Compute effective target card index when moving within the same column.
+        let src_count = self.columns[src_col_idx].card_count();
+        if src_col_idx == target_col_idx {
+            let desired = target_card_idx.unwrap_or(src_count);
+            if desired == src_card_idx || desired == src_card_idx + 1 {
+                return false;
+            }
+        }
+
+        let src_is_done = self.columns[src_col_idx].is_done_column();
+        let dst_is_done = self.columns[target_col_idx].is_done_column();
+
+        // Remove card from source column.
+        let Some(src_item_pos) = self.columns[src_col_idx]
+            .items
+            .iter()
+            .position(|item| matches!(item, ColumnItem::Card(c) if c.id == card_id))
+        else {
+            return false;
+        };
+        let ColumnItem::Card(mut card) = self.columns[src_col_idx].items.remove(src_item_pos)
+        else {
+            return false;
+        };
+
+        // Done-column auto-check sync.
+        if done_auto_check && src_col_idx != target_col_idx {
+            if dst_is_done && !src_is_done {
+                card.set_checked(true);
+            } else if src_is_done && !dst_is_done {
+                card.set_checked(false);
+            }
+        }
+
+        let dst_col = &mut self.columns[target_col_idx];
+        let adjusted_target = target_card_idx.map(|idx| {
+            if src_col_idx == target_col_idx && idx > src_card_idx {
+                idx - 1
+            } else {
+                idx
+            }
+        });
+
+        let insert_item_idx = match adjusted_target {
+            Some(k) => dst_col
+                .item_index_for_card(k)
+                .unwrap_or_else(|| dst_col.append_card_item_index()),
+            None => dst_col.append_card_item_index(),
+        };
+
+        dst_col
+            .items
+            .insert(insert_item_idx, ColumnItem::Card(card));
+        true
+    }
+
+    pub fn add_column(&mut self, name: &str) -> Option<usize> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Ensure a blank separator line at the end of the previous column for clean Markdown.
+        if let Some(prev) = self.columns.last_mut() {
+            let needs_blank = match prev.items.last() {
+                Some(ColumnItem::RawLines(lines)) => {
+                    lines.last().is_some_and(|l| !l.trim().is_empty())
+                }
+                Some(ColumnItem::Card(_)) | None => true,
+            };
+            if needs_blank {
+                prev.items.push(ColumnItem::RawLines(vec![String::new()]));
+            }
+        }
+        let id = self.alloc_id();
+        self.columns.push(Column {
+            id,
+            raw_heading: format!("## {trimmed}"),
+            name: trimmed.to_string(),
+            items: vec![ColumnItem::RawLines(vec![String::new()])],
+        });
+        Some(self.columns.len() - 1)
+    }
+
+    pub fn rename_column(&mut self, col_idx: usize, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        let Some(col) = self.columns.get_mut(col_idx) else {
+            return false;
+        };
+        if trimmed.is_empty() || col.name == trimmed {
+            return false;
+        }
+        col.name = trimmed.to_string();
+        col.raw_heading = format!("## {trimmed}");
+        true
+    }
+
+    pub fn delete_column(&mut self, col_idx: usize) -> bool {
+        if col_idx >= self.columns.len() {
+            return false;
+        }
+        self.columns.remove(col_idx);
+        true
+    }
+}
+
+/// Bounded Undo / Redo stack storing full lossless `BoardDoc` snapshots.
+#[derive(Debug, Clone)]
+pub struct History {
+    undo_stack: Vec<BoardDoc>,
+    redo_stack: Vec<BoardDoc>,
+    max_depth: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new(100)
+    }
+}
+
+impl History {
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            max_depth: max_depth.max(1),
+        }
+    }
+
+    pub fn push(&mut self, snapshot: BoardDoc) {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > self.max_depth {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self, current: BoardDoc) -> Option<BoardDoc> {
+        let prev = self.undo_stack.pop()?;
+        self.redo_stack.push(current);
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: BoardDoc) -> Option<BoardDoc> {
+        let next = self.redo_stack.pop()?;
+        self.undo_stack.push(current);
+        Some(next)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn lossless_roundtrip_with_frontmatter_comments_japanese_and_code_fences() {
+        let md = "\
+---
+title: 個人タスクボード
+tags: [kanban, local]
+note: \"## not a column\"
+---
+
+# 開発タスク管理
+
+<!-- トップコメント: 絶対に消してはいけない -->
+
+```markdown
+## コードブロック内の見出しは無視される
+- [ ] これもカードではない
+```
+
+## Todo
+
+<!-- Sprint 12 -->
+- [ ] API 仕様書を確認する #設計 #backend !high due:2026-12-25
+  詳細メモ1行目
+  詳細メモ2行目（日本語OK）
+\tタブインデントも保持される
+- [ ] UI の微調整   #ui   !low
+
+### サブメモ（不明なセクションも維持）
+- 通常の箇条書き
+
+## Doing
+
+* [ ] ドラッグ＆ドロップ実装 #ui !med due:2026-12-22
+  - [ ] サブチェックリストもノート扱い
+
+## Done
+
+- [X] 初期セットアップ完了 #infra
+
+# Appendix
+
+末尾のフリーメモとコメント
+<!-- EOF -->
+";
+        let doc = parse_board(md);
+        assert_eq!(doc.columns.len(), 3);
+        assert_eq!(doc.columns[0].name, "Todo");
+        assert_eq!(doc.columns[1].name, "Doing");
+        assert_eq!(doc.columns[2].name, "Done");
+
+        let serialized = serialize_board(&doc);
+        assert_eq!(serialized, md, "Untouched round-trip must be byte-for-byte identical");
+
+        // Verify parsed metadata
+        let c0 = doc.columns[0].card_at(0).unwrap();
+        assert_eq!(c0.title, "API 仕様書を確認する");
+        assert_eq!(c0.tags, vec!["設計", "backend"]);
+        assert_eq!(c0.priority, Some(Priority::High));
+        assert_eq!(c0.due.as_deref(), Some("2026-12-25"));
+        assert_eq!(
+            c0.notes_text(),
+            "詳細メモ1行目\n詳細メモ2行目（日本語OK）\nタブインデントも保持される"
+        );
+
+        let c_done = doc.columns[2].card_at(0).unwrap();
+        assert!(c_done.checked);
+        assert_eq!(c_done.check_char, 'X');
+    }
+
+    #[test]
+    fn lossless_roundtrip_preserves_crlf_and_no_trailing_newline() {
+        let md = "# Title\r\n\r\n## Todo\r\n- [ ] Task A #a !high\r\n  note line";
+        let doc = parse_board(md);
+        assert_eq!(doc.line_ending, model::LineEnding::CrLf);
+        assert!(!doc.trailing_newline);
+        assert_eq!(serialize_board(&doc), md);
+    }
+
+    #[test]
+    fn edit_and_move_preserve_untouched_content_and_done_sync() {
+        let md = "\
+---
+author: deku
+---
+
+# Board
+
+<!-- keep me -->
+
+## Todo
+
+- [ ] First task   #alpha   !high
+  keep this note
+- [ ] Second task #beta
+
+## Done
+
+- [x] Finished item #done-tag
+";
+        let mut doc = parse_board(md);
+        let first_id = doc.columns[0].card_at(0).unwrap().id;
+        let second_id = doc.columns[0].card_at(1).unwrap().id;
+        let done_id = doc.columns[1].card_at(0).unwrap().id;
+
+        // Move second task to Done with done_auto_check = true -> becomes [x].
+        assert!(doc.move_card(second_id, 1, None, true));
+        let out = serialize_board(&doc);
+        assert!(out.contains("<!-- keep me -->"));
+        assert!(out.contains("author: deku"));
+        // First task kept its original spacing verbatim!
+        assert!(out.contains("- [ ] First task   #alpha   !high\n  keep this note\n"));
+        assert!(out.contains("- [x] Second task #beta\n"));
+
+        // Move Finished item from Done to Todo with done_auto_check = true -> becomes [ ].
+        assert!(doc.move_card(done_id, 0, Some(0), true));
+        let out2 = serialize_board(&doc);
+        assert!(out2.contains("- [ ] Finished item #done-tag\n"));
+
+        // Move First task to Done with done_auto_check = false -> stays [ ].
+        assert!(doc.move_card(first_id, 1, None, false));
+        let out3 = serialize_board(&doc);
+        assert!(out3.contains("- [ ] First task   #alpha   !high\n  keep this note\n"));
+    }
+
+    #[test]
+    fn metadata_parsing_edge_cases_and_overdue() {
+        let (title, tags, prio, due) =
+            parse_inline_metadata("Fix #bug #ui/nav !medium due:2026-02-28 due:invalid #bug");
+        assert_eq!(title, "Fix due:invalid");
+        assert_eq!(tags, vec!["bug", "ui/nav"]);
+        assert_eq!(prio, Some(Priority::Med));
+        assert_eq!(due.as_deref(), Some("2026-02-28"));
+
+        let mut card = Card::new(1, title, tags, prio, due, false);
+        let today = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        assert!(card.is_overdue(today));
+        card.set_checked(true);
+        assert!(!card.is_overdue(today));
+    }
+
+    #[test]
+    fn undo_redo_and_column_operations() {
+        let mut doc = parse_board(SAMPLE_BOARD_MD);
+        let mut history = History::default();
+
+        let original_md = serialize_board(&doc);
+        history.push(doc.clone());
+        let new_id = doc.add_card(0, "Write tests #qa !high due:2026-12-28", true).unwrap();
+        assert!(doc.find_card(new_id).is_some());
+        let after_add = serialize_board(&doc);
+        assert_ne!(after_add, original_md);
+
+        history.push(doc.clone());
+        let col_idx = doc.add_column("Backlog").unwrap();
+        assert!(doc.rename_column(col_idx, "Icebox"));
+        assert_eq!(doc.columns[col_idx].name, "Icebox");
+
+        // Undo column add/rename
+        doc = history.undo(doc).unwrap();
+        assert_eq!(serialize_board(&doc), after_add);
+
+        // Undo card add
+        doc = history.undo(doc).unwrap();
+        assert_eq!(serialize_board(&doc), original_md);
+        assert!(!history.can_undo());
+        assert!(history.can_redo());
+
+        // Redo card add
+        doc = history.redo(doc).unwrap();
+        assert_eq!(serialize_board(&doc), after_add);
+    }
+
+    #[test]
+    fn atomic_save_writes_cleanly_without_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!("boarddesk_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("board.md");
+
+        atomic_write_file(&path, SAMPLE_BOARD_MD).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE_BOARD_MD);
+
+        let updated = format!("{SAMPLE_BOARD_MD}\n<!-- updated -->\n");
+        atomic_write_file(&path, &updated).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "No temporary files should remain");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_update_multiline_notes_and_within_column_reorder() {
+        let md = "## Todo\n- [ ] Card 1\n- [ ] Card 2\n- [ ] Card 3\n\n## 完了\n";
+        let mut doc = parse_board(md);
+        let c1 = doc.columns[0].card_at(0).unwrap().id;
+        let c2 = doc.columns[0].card_at(1).unwrap().id;
+        let c3 = doc.columns[0].card_at(2).unwrap().id;
+
+        // Edit Card 2 with multi-line notes, tags, priority, due date.
+        let tags = parse_tags_field("#work, ui #日本語");
+        assert_eq!(tags, vec!["work", "ui", "日本語"]);
+        let due = validate_due_field("2026-12-30").unwrap();
+        assert!(validate_due_field("not-a-date").is_err());
+
+        assert!(doc.update_card(
+            c2,
+            "Updated Card 2".into(),
+            tags,
+            Some(Priority::Med),
+            due,
+            "Line A\n\nLine B",
+            false,
+        ));
+
+        // Reorder Card 3 before Card 1
+        assert!(doc.move_card(c3, 0, Some(0), true));
+        let titles: Vec<&str> = doc.columns[0].cards().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["Card 3", "Card 1", "Updated Card 2"]);
+
+        // Move Card 1 to Japanese Done column ("完了") -> auto-checked
+        assert!(doc.move_card(c1, 1, None, true));
+        assert!(doc.columns[1].card_at(0).unwrap().checked);
+
+        // Round-trip re-parse verifies blank line inside multiline notes survives cleanly
+        let serialized = serialize_board(&doc);
+        let reparsed = parse_board(&serialized);
+        let reparsed_c2 = reparsed.columns[0].card_at(1).unwrap();
+        assert_eq!(reparsed_c2.title, "Updated Card 2");
+        assert_eq!(reparsed_c2.notes_text(), "Line A\n\nLine B");
+        assert_eq!(serialize_board(&reparsed), serialized);
+    }
+}

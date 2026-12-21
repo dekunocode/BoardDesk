@@ -1,0 +1,33 @@
+#pragma code_page(65001)
+#include <winver.h>
+
+1 ICON "boarddesk.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "deku"
+            VALUE "FileDescription", "BoardDesk - Local Markdown Kanban Board"
+            VALUE "FileVersion", "0.1.0.0"
+            VALUE "InternalName", "boarddesk.exe"
+            VALUE "LegalCopyright", "Copyright (c) 2026 deku"
+            VALUE "OriginalFilename", "boarddesk.exe"
+            VALUE "ProductName", "BoardDesk"
+            VALUE "ProductVersion", "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
