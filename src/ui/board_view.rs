@@ -13,7 +13,7 @@ use crate::markdown::{
     parse_board, parse_tags_field, serialize_board, validate_due_field,
 };
 use crate::settings::{
-    AppSettings, StoredWindowBounds, default_board_path, save_settings,
+    AppSettings, StoredWindowBounds, default_board_path, is_valid_bounds_for_save, save_settings,
 };
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -223,11 +223,12 @@ impl BoardView {
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed => {
-                    this.clamp_selection();
+                    this.clamp_selection(cx);
                     cx.notify();
                 }
                 TextInputEvent::Escape => {
                     this.search_input.update(cx, |inp, cx| inp.set_text_silent("", cx));
+                    this.clamp_selection(cx);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
@@ -271,7 +272,9 @@ impl BoardView {
     }
 
     pub fn shutdown_and_save(&mut self, bounds: StoredWindowBounds) {
-        self.settings.window_bounds = Some(bounds);
+        if is_valid_bounds_for_save(&bounds) {
+            self.settings.window_bounds = Some(bounds);
+        }
         self.settings.board_path = Some(self.board_path.to_string_lossy().to_string());
         save_settings(&self.settings);
     }
@@ -330,7 +333,23 @@ impl BoardView {
                             .await;
                         while rx.try_recv().is_ok() {}
 
-                        let Ok(disk_text) = fs::read_to_string(&path) else {
+                        // Retry briefly if external editor still holds a transient sharing lock.
+                        let mut disk_text_opt = None;
+                        for attempt in 0..3 {
+                            match fs::read_to_string(&path) {
+                                Ok(t) => {
+                                    disk_text_opt = Some(t);
+                                    break;
+                                }
+                                Err(_) if attempt < 2 => {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(60))
+                                        .await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let Some(disk_text) = disk_text_opt else {
                             continue;
                         };
                         let ok = this.update(cx, |view, cx| {
@@ -368,7 +387,7 @@ impl BoardView {
         self.last_disk_content = disk_text;
         self.external_conflict = None;
         self.history.clear();
-        self.clamp_selection();
+        self.clamp_selection(cx);
         self.show_toast("Reloaded external changes", cx);
     }
 
@@ -383,18 +402,26 @@ impl BoardView {
     }
 
     fn resolve_conflict_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.external_conflict = None;
         if self.editor.is_some() {
-            self.save_card_editor(window, cx);
+            if !self.try_save_card_editor(window, cx, true) {
+                return;
+            }
+            self.external_conflict = None;
+            cx.notify();
         } else {
+            self.external_conflict = None;
+            if !matches!(self.inline_mode, InlineInputMode::None) {
+                self.commit_inline_input(window, cx);
+            }
             self.save_board_to_disk(Some("Overwrote disk file with your edits"), cx);
         }
     }
 
     fn save_board_to_disk(&mut self, toast: Option<&str>, cx: &mut Context<Self>) {
         let serialized = serialize_board(&self.doc);
-        // Record before write so watcher events from our atomic rename are always suppressed.
-        self.last_disk_content = serialized.clone();
+        // Record before write so watcher events from our atomic rename are always suppressed;
+        // restore on failure so disk state tracking never diverges.
+        let prev_disk_content = std::mem::replace(&mut self.last_disk_content, serialized.clone());
         match atomic_write_file(&self.board_path, &serialized) {
             Ok(()) => {
                 if let Some(msg) = toast {
@@ -404,6 +431,7 @@ impl BoardView {
                 }
             }
             Err(err) => {
+                self.last_disk_content = prev_disk_content;
                 self.show_toast(format!("Save failed: {err}"), cx);
             }
         }
@@ -419,7 +447,7 @@ impl BoardView {
         let done_sync = self.settings.done_auto_check;
         if f(&mut self.doc, done_sync) {
             self.history.push(before);
-            self.clamp_selection();
+            self.clamp_selection(cx);
             self.save_board_to_disk(toast, cx);
         }
     }
@@ -450,15 +478,13 @@ impl BoardView {
         self.editor = None;
         self.inline_mode = InlineInputMode::None;
         self.external_conflict = None;
+        self.search_input
+            .update(cx, |inp, cx| inp.set_text_silent("", cx));
         self.active_tag_filter = None;
         self.active_priority_filter = None;
         self.selected_col = 0;
-        self.selected_card_id = self
-            .doc
-            .columns
-            .first()
-            .and_then(|c| c.card_at(0))
-            .map(|c| c.id);
+        self.selected_card_id = None;
+        self.clamp_selection(cx);
 
         self.settings.board_path = Some(path.to_string_lossy().to_string());
         save_settings(&self.settings);
@@ -580,6 +606,7 @@ impl BoardView {
     fn toggle_done_collapsed(&mut self, cx: &mut Context<Self>) {
         self.settings.done_collapsed = !self.settings.done_collapsed;
         save_settings(&self.settings);
+        self.clamp_selection(cx);
         cx.notify();
     }
 
@@ -587,8 +614,9 @@ impl BoardView {
         let Some(prev) = self.history.undo(self.doc.clone()) else {
             return;
         };
+        self.inline_mode = InlineInputMode::None;
         self.doc = prev;
-        self.clamp_selection();
+        self.clamp_selection(cx);
         self.save_board_to_disk(Some("Undone"), cx);
     }
 
@@ -596,9 +624,19 @@ impl BoardView {
         let Some(next) = self.history.redo(self.doc.clone()) else {
             return;
         };
+        self.inline_mode = InlineInputMode::None;
         self.doc = next;
-        self.clamp_selection();
+        self.clamp_selection(cx);
         self.save_board_to_disk(Some("Redone"), cx);
+    }
+
+    fn is_col_collapsed(&self, col_idx: usize) -> bool {
+        self.settings.done_collapsed
+            && self
+                .doc
+                .columns
+                .get(col_idx)
+                .is_some_and(|c| c.is_done_column())
     }
 
     fn card_matches_filters(&self, card: &Card, search_lower: &str) -> bool {
@@ -616,6 +654,9 @@ impl BoardView {
     }
 
     fn visible_card_ids_in_col(&self, col_idx: usize, cx: &App) -> Vec<u64> {
+        if self.is_col_collapsed(col_idx) {
+            return Vec::new();
+        }
         let Some(col) = self.doc.columns.get(col_idx) else {
             return Vec::new();
         };
@@ -626,7 +667,7 @@ impl BoardView {
             .collect()
     }
 
-    fn clamp_selection(&mut self) {
+    fn clamp_selection(&mut self, cx: &App) {
         if self.doc.columns.is_empty() {
             self.selected_col = 0;
             self.selected_card_id = None;
@@ -635,15 +676,19 @@ impl BoardView {
         if self.selected_col >= self.doc.columns.len() {
             self.selected_col = self.doc.columns.len() - 1;
         }
+        let query_lower = self.search_input.read(cx).text().trim().to_lowercase();
         if let Some(card_id) = self.selected_card_id
-            && let Some((ci, _, _)) = self.doc.find_card(card_id)
+            && let Some((ci, _, card)) = self.doc.find_card(card_id)
+            && !self.is_col_collapsed(ci)
+            && self.card_matches_filters(card, &query_lower)
         {
             self.selected_col = ci;
             return;
         }
-        self.selected_card_id = self.doc.columns[self.selected_col]
-            .card_at(0)
-            .map(|c| c.id);
+        self.selected_card_id = self
+            .visible_card_ids_in_col(self.selected_col, cx)
+            .first()
+            .copied();
     }
 
     // --- Inline input modes ---
@@ -830,7 +875,7 @@ impl BoardView {
                 "ed-notes",
                 "Detail notes (stored as indented Markdown lines)...",
                 notes_str,
-                160.0,
+                130.0,
                 theme,
                 cx,
             )
@@ -895,8 +940,17 @@ impl BoardView {
     }
 
     fn save_card_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.try_save_card_editor(window, cx, false);
+    }
+
+    fn try_save_card_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        force_disk_write: bool,
+    ) -> bool {
         let Some(ed) = &self.editor else {
-            return;
+            return false;
         };
         let card_id = ed.card_id;
         let checked = ed.checked;
@@ -907,7 +961,7 @@ impl BoardView {
                 ed.error_msg = Some("Title cannot be empty".into());
             }
             cx.notify();
-            return;
+            return false;
         }
         let tags = parse_tags_field(ed.tags_input.read(cx).text());
         let due = match validate_due_field(ed.due_input.read(cx).text()) {
@@ -917,16 +971,22 @@ impl BoardView {
                     ed.error_msg = Some(err);
                 }
                 cx.notify();
-                return;
+                return false;
             }
         };
         let notes = ed.notes_area.read(cx).text().to_string();
 
         self.editor = None;
+        let mut changed = false;
         self.mutate_board(Some("Card saved"), cx, |doc, _| {
-            doc.update_card(card_id, title, tags, priority, due, &notes, checked)
+            changed = doc.update_card(card_id, title, tags, priority, due, &notes, checked);
+            changed
         });
+        if force_disk_write && !changed {
+            self.save_board_to_disk(Some("Overwrote disk file with your edits"), cx);
+        }
         window.focus(&self.focus_handle, cx);
+        true
     }
 
     fn close_card_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1002,6 +1062,7 @@ impl BoardView {
         });
         self.selected_col = dst;
         self.selected_card_id = Some(card_id);
+        self.clamp_selection(cx);
         cx.notify();
     }
 
@@ -1012,19 +1073,23 @@ impl BoardView {
         let Some(card_id) = self.selected_card_id else {
             return;
         };
-        let Some((col_idx, card_idx, _)) = self.doc.find_card(card_id) else {
+        let Some((col_idx, _, _)) = self.doc.find_card(card_id) else {
             return;
         };
-        let count = self.doc.columns[col_idx].card_count();
-        if count <= 1 {
+        let visible_ids = self.visible_card_ids_in_col(col_idx, cx);
+        let Some(vis_pos) = visible_ids.iter().position(|&id| id == card_id) else {
             return;
-        }
+        };
         let target_idx = if delta < 0 {
-            card_idx.checked_sub(1)
-        } else if card_idx + 1 < count {
-            Some(card_idx + 2)
+            vis_pos
+                .checked_sub(1)
+                .and_then(|p| self.doc.find_card(visible_ids[p]))
+                .map(|(_, idx, _)| idx)
         } else {
-            None
+            visible_ids
+                .get(vis_pos + 1)
+                .and_then(|&id| self.doc.find_card(id))
+                .map(|(_, idx, _)| idx + 1)
         };
         let Some(dst_idx) = target_idx else {
             return;
@@ -1111,6 +1176,7 @@ impl BoardView {
             return;
         }
         self.show_help = false;
+        self.inline_mode = InlineInputMode::None;
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
@@ -1145,6 +1211,7 @@ impl BoardView {
                 .update(cx, |inp, cx| inp.set_text_silent("", cx));
             self.active_tag_filter = None;
             self.active_priority_filter = None;
+            self.clamp_selection(cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -1184,15 +1251,15 @@ impl BoardView {
         div()
             .id(id)
             .flex_shrink_0()
-            .h(px(28.0))
-            .px(px(9.0))
+            .h(px(27.0))
+            .px(px(7.5))
             .flex()
             .items_center()
             .bg(bg)
             .border_1()
             .border_color(border)
             .rounded(px(6.0))
-            .text_size(px(12.0))
+            .text_size(px(11.5))
             .text_color(fg)
             .cursor(if disabled {
                 CursorStyle::Arrow
@@ -1225,7 +1292,7 @@ impl BoardView {
         div()
             .w_full()
             .h(px(44.0))
-            .px(px(12.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .justify_between()
@@ -1233,45 +1300,52 @@ impl BoardView {
             .bg(t.bar_bg)
             .border_b_1()
             .border_color(t.border)
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
+                    .gap(px(6.0))
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(14.0))
+                            .text_size(px(13.5))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text_primary)
                             .child("BoardDesk"),
                     )
                     .child(
                         div()
-                            .px(px(7.0))
+                            .min_w_0()
+                            .max_w(px(140.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .px(px(6.0))
                             .py(px(2.0))
                             .bg(t.card_bg)
                             .border_1()
                             .border_color(t.border)
                             .rounded(px(5.0))
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(t.text_secondary)
                             .child(file_name),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(t.text_muted)
-                            .child(format!("{total} cards · {done} done")),
+                            .child(format!("{done}/{total} ✓")),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .flex_shrink_0()
                     .child(
                         self.toolbar_button("btn-open", "Open", false, dialogs_disabled)
@@ -1286,7 +1360,7 @@ impl BoardView {
                             })),
                     )
                     .child(
-                        self.toolbar_button("btn-editor", "Open in Editor", false, false)
+                        self.toolbar_button("btn-editor", "Editor", false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_in_external_editor(cx);
                             })),
@@ -1311,9 +1385,9 @@ impl BoardView {
                         self.toolbar_button(
                             "btn-done-sync",
                             if done_sync {
-                                "Done [x]: ON"
+                                "Auto ✓"
                             } else {
-                                "Done [x]: OFF"
+                                "Auto ○"
                             },
                             done_sync,
                             false,
@@ -1347,13 +1421,13 @@ impl BoardView {
                         div()
                             .id("btn-add-col-top")
                             .flex_shrink_0()
-                            .h(px(28.0))
-                            .px(px(10.0))
+                            .h(px(27.0))
+                            .px(px(8.5))
                             .flex()
                             .items_center()
                             .bg(t.accent)
                             .rounded(px(6.0))
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.accent_text)
                             .cursor(CursorStyle::PointingHand)
@@ -1361,7 +1435,7 @@ impl BoardView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_add_column(window, cx);
                             }))
-                            .child("+ Column"),
+                            .child("+ Col"),
                     ),
             )
     }
@@ -1390,7 +1464,7 @@ impl BoardView {
             .bg(t.bg)
             .border_b_1()
             .border_color(t.border)
-            .child(div().w(px(250.0)).flex_shrink_0().child(self.search_input.clone()))
+            .child(div().w(px(220.0)).flex_shrink_0().child(self.search_input.clone()))
             .child(
                 div()
                     .flex_1()
@@ -1419,6 +1493,7 @@ impl BoardView {
                                 } else {
                                     this.active_priority_filter = Some(prio);
                                 }
+                                this.clamp_selection(cx);
                                 cx.notify();
                             }))
                             .child(label)
@@ -1451,6 +1526,7 @@ impl BoardView {
                                 } else {
                                     this.active_tag_filter = Some(tag_click.clone());
                                 }
+                                this.clamp_selection(cx);
                                 cx.notify();
                             }))
                             .child(format!("#{tag}"))
@@ -1472,6 +1548,7 @@ impl BoardView {
                                         .update(cx, |i, cx| i.set_text_silent("", cx));
                                     this.active_tag_filter = None;
                                     this.active_priority_filter = None;
+                                    this.clamp_selection(cx);
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }))
@@ -1646,6 +1723,7 @@ impl BoardView {
                 }
             }))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.inline_mode = InlineInputMode::None;
                 this.selected_col = col_idx;
                 this.selected_card_id = Some(card_id);
                 if ev.click_count() >= 2 {
@@ -1789,6 +1867,7 @@ impl BoardView {
                                     } else {
                                         this.active_tag_filter = Some(tag_click.clone());
                                     }
+                                    this.clamp_selection(cx);
                                     cx.notify();
                                 }))
                                 .child(format!("#{tag}"))
@@ -1838,7 +1917,7 @@ impl BoardView {
                         doc.move_card(dragged.card_id, col_idx, None, done_sync)
                     });
                     this.selected_col = col_idx;
-                    this.selected_card_id = Some(dragged.card_id);
+                    this.selected_card_id = None;
                     cx.notify();
                 }))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2044,7 +2123,7 @@ impl BoardView {
                             ),
                     ),
             )
-            // Cards vertical scroll list + bottom drop area
+            // Cards vertical scroll list + full-area drop target for empty/tail drops
             .child(
                 div()
                     .id(SharedString::from(format!("col-scroll-{col_id}")))
@@ -2055,36 +2134,33 @@ impl BoardView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .drag_over::<DraggedCard>(move |style, _, _, _| style.bg(t.drop_highlight))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
+                        this.mutate_board(None, cx, |doc, done_sync| {
+                            doc.move_card(dragged.card_id, col_idx, None, done_sync)
+                        });
+                        this.selected_col = col_idx;
+                        this.selected_card_id = Some(dragged.card_id);
+                        this.clamp_selection(cx);
+                        cx.notify();
+                    }))
                     .children(cards_rendered)
-                    // Bottom drop zone for appending to end of column (or dropping into empty column)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("col-drop-tail-{col_id}")))
-                            .w_full()
-                            .min_h(px(36.0))
-                            .flex_1()
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .drag_over::<DraggedCard>(move |style, _, _, _| {
-                                style
-                                    .border_1()
-                                    .border_color(t.accent)
-                                    .bg(t.drop_highlight)
-                            })
-                            .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
-                                this.mutate_board(None, cx, |doc, done_sync| {
-                                    doc.move_card(dragged.card_id, col_idx, None, done_sync)
-                                });
-                                this.selected_col = col_idx;
-                                this.selected_card_id = Some(dragged.card_id);
-                                cx.notify();
-                            }))
-                            .when(total_in_col == 0, |el| el.child("Drop card here")),
-                    ),
+                    .when(total_in_col == 0, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_h(px(64.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child("Drop card here"),
+                        )
+                    }),
             )
             // Footer: quick add card
             .child(
@@ -2277,26 +2353,28 @@ impl BoardView {
                 .child(
                     div()
                         .id("card-drawer-panel")
-                        .w(px(420.0))
+                        .w(px(400.0))
+                        .max_w_full()
                         .h_full()
-                        .p(px(18.0))
+                        .p(px(14.0))
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(px(10.0))
                         .bg(t.bar_bg)
                         .border_l_1()
                         .border_color(t.border)
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // Header
+                        // Header (pinned)
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(15.0))
+                                        .text_size(px(14.5))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(t.text_primary)
                                         .child("Edit Card"),
@@ -2317,6 +2395,77 @@ impl BoardView {
                                         .child("Esc"),
                                 ),
                         )
+                        // Scrollable form body so footer stays reachable even at 760x480
+                        .child(
+                            div()
+                                .id("card-drawer-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .pr(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                // Conflict alert inside drawer so it stays clickable above .occlude() backdrop
+                        .when(self.external_conflict.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.warning_bg)
+                                    .border_1()
+                                    .border_color(t.warning)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.warning)
+                                            .child("File changed externally on disk."),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("btn-drawer-conflict-reload")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.card_bg)
+                                                    .border_1()
+                                                    .border_color(t.warning)
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_primary)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.resolve_conflict_reload(window, cx);
+                                                    }))
+                                                    .child("Reload from disk"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-drawer-conflict-overwrite")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.warning)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent_text)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.resolve_conflict_overwrite(window, cx);
+                                                    }))
+                                                    .child("Overwrite disk"),
+                                            ),
+                                    ),
+                            )
+                        })
                         // Status & Column row
                         .child(
                             div()
@@ -2541,8 +2690,7 @@ impl BoardView {
                         // Notes (multi-line TextArea)
                         .child(
                             div()
-                                .flex_1()
-                                .min_h_0()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
@@ -2558,6 +2706,7 @@ impl BoardView {
                         .when_some(error_msg, |el, msg| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(8.0))
                                     .py(px(5.0))
                                     .rounded(px(5.0))
@@ -2566,10 +2715,12 @@ impl BoardView {
                                     .text_color(t.danger)
                                     .child(msg),
                             )
-                        })
-                        // Footer actions
+                        }),
+                        )
+                        // Footer actions (pinned)
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .pt(px(6.0))
                                 .border_t_1()
                                 .border_color(t.border)
@@ -2677,16 +2828,19 @@ impl BoardView {
                 .child(
                     div()
                         .id("help-overlay-card")
-                        .w(px(460.0))
-                        .p(px(18.0))
+                        .w(px(450.0))
+                        .max_w_full()
+                        .max_h(px(430.0))
+                        .p(px(14.0))
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(6.0))
                         .bg(t.bar_bg)
                         .border_1()
                         .border_color(t.border)
                         .rounded(px(10.0))
                         .shadow_lg()
+                        .overflow_y_scroll()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -2751,7 +2905,14 @@ impl BoardView {
 
     fn render_status_bar(&self) -> impl IntoElement {
         let t = self.theme;
-        let full_path = self.board_path.to_string_lossy().to_string();
+        let display_path = std::env::var_os("USERPROFILE")
+            .and_then(|home| {
+                self.board_path
+                    .strip_prefix(home)
+                    .ok()
+                    .map(|rel| format!("~\\{}", rel.display()))
+            })
+            .unwrap_or_else(|| self.board_path.to_string_lossy().to_string());
         let watch_text = if self.watcher_active {
             "● Watching"
         } else {
@@ -2780,8 +2941,9 @@ impl BoardView {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(t.text_muted)
-                    .child(full_path),
+                    .child(display_path),
             )
             .child(
                 div()

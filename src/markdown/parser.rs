@@ -3,17 +3,21 @@ use chrono::NaiveDate;
 use super::model::{BoardDoc, Card, Column, ColumnItem, LineEnding, Priority};
 
 pub fn parse_board(input: &str) -> BoardDoc {
-    let line_ending = if input.contains("\r\n") {
+    let (has_bom, body) = match input.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, input),
+    };
+    let line_ending = if body.contains("\r\n") {
         LineEnding::CrLf
     } else {
         LineEnding::Lf
     };
-    let trailing_newline = input.ends_with('\n');
+    let trailing_newline = body.ends_with('\n');
 
-    let lines: Vec<String> = if input.is_empty() {
+    let lines: Vec<String> = if body.is_empty() {
         Vec::new()
     } else {
-        let trimmed = input.strip_suffix('\n').unwrap_or(input);
+        let trimmed = body.strip_suffix('\n').unwrap_or(body);
         trimmed
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
@@ -21,6 +25,7 @@ pub fn parse_board(input: &str) -> BoardDoc {
     };
 
     let mut doc = BoardDoc {
+        has_bom,
         line_ending,
         trailing_newline,
         preamble: Vec::new(),
@@ -32,19 +37,16 @@ pub fn parse_board(input: &str) -> BoardDoc {
     let total = lines.len();
     let mut i = 0;
 
-    // 1. Preserve YAML frontmatter verbatim in preamble.
-    if total > 0 && lines[0].trim() == "---" {
-        doc.preamble.push(lines[0].clone());
-        i = 1;
-        while i < total {
-            let line = &lines[i];
-            doc.preamble.push(line.clone());
-            let trimmed = line.trim();
-            i += 1;
-            if trimmed == "---" || trimmed == "..." {
-                break;
-            }
-        }
+    // 1. Preserve YAML frontmatter verbatim in preamble (only if properly closed by `---` or `...`).
+    if total > 1
+        && lines[0].trim() == "---"
+        && let Some(rel_close) = lines[1..]
+            .iter()
+            .position(|l| matches!(l.trim(), "---" | "..."))
+    {
+        let close_idx = 1 + rel_close;
+        doc.preamble.extend_from_slice(&lines[..=close_idx]);
+        i = close_idx + 1;
     }
 
     let mut fence: Option<(char, usize)> = None;
@@ -181,11 +183,14 @@ fn detect_opening_fence(trimmed: &str) -> Option<(char, usize)> {
         return None;
     }
     let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count >= 3 {
-        Some((first, count))
-    } else {
-        None
+    if count < 3 {
+        return None;
     }
+    // CommonMark: backtick fence info strings cannot contain backticks (prevents inline ```code``` false positive).
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
 }
 
 fn is_closing_fence(trimmed: &str, fchar: char, min_len: usize) -> bool {
@@ -200,16 +205,23 @@ fn is_h1_heading(line: &str) -> bool {
 fn parse_h2_heading(line: &str) -> Option<String> {
     let rest = line.strip_prefix("## ")?;
     let trimmed = rest.trim();
-    // Strip optional ATX closing hashes (e.g. "## Todo ##").
-    let without_closing = trimmed
-        .trim_end_matches('#')
-        .trim_end();
-    let name = if without_closing.is_empty() {
-        trimmed
+    if trimmed.is_empty() {
+        return None;
+    }
+    // CommonMark: optional ATX closing `#` sequence only counts when preceded by whitespace (keeps `## C#` intact).
+    let stripped_hashes = trimmed.trim_end_matches('#');
+    let name = if stripped_hashes.len() < trimmed.len()
+        && stripped_hashes.ends_with([' ', '\t'])
+    {
+        stripped_hashes.trim_end()
     } else {
-        without_closing
+        trimmed
     };
-    Some(name.to_string())
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
 }
 
 fn has_later_h2_outside_fence(rest: &[String]) -> bool {
@@ -338,7 +350,7 @@ pub fn parse_tag_token(token: &str) -> Option<String> {
 }
 
 pub fn parse_due_token(token: &str) -> Option<String> {
-    if token.len() != 14 {
+    if !token.is_ascii() || token.len() != 14 {
         return None;
     }
     let prefix = &token[..4];
@@ -353,10 +365,10 @@ pub fn parse_due_token(token: &str) -> Option<String> {
     }
 }
 
-/// Parses a user-entered tag field (accepts `#tag`, `tag`, comma or whitespace separated).
+/// Parses a user-entered tag field (accepts `#tag`, `tag`, comma/Japanese comma or whitespace separated).
 pub fn parse_tags_field(input: &str) -> Vec<String> {
     let mut tags = Vec::new();
-    for part in input.split(|c: char| c.is_whitespace() || c == ',') {
+    for part in input.split(|c: char| c.is_whitespace() || matches!(c, ',' | '、' | '，')) {
         let cleaned = part.trim().trim_start_matches('#');
         if !cleaned.is_empty()
             && cleaned
@@ -376,10 +388,14 @@ pub fn validate_due_field(input: &str) -> Result<Option<String>, String> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let date_part = trimmed
-        .strip_prefix("due:")
-        .or_else(|| trimmed.strip_prefix("DUE:"))
-        .unwrap_or(trimmed);
+    let date_part = if trimmed.len() >= 4
+        && trimmed.is_char_boundary(4)
+        && trimmed[..4].eq_ignore_ascii_case("due:")
+    {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
     if NaiveDate::parse_from_str(date_part, "%Y-%m-%d").is_ok() {
         Ok(Some(date_part.to_string()))
     } else {

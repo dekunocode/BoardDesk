@@ -110,17 +110,13 @@ impl Card {
 
     /// Replaces detail notes from editor text; only called when notes actually changed.
     pub fn set_notes_text(&mut self, text: &str) {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut lines: Vec<&str> = normalized.split('\n').collect();
-        while lines.last().is_some_and(|l| l.trim().is_empty()) {
-            lines.pop();
-        }
-        if lines.is_empty() {
+        let normalized = normalize_notes_for_compare(text);
+        if normalized.is_empty() {
             self.raw_notes.clear();
             return;
         }
-        self.raw_notes = lines
-            .into_iter()
+        self.raw_notes = normalized
+            .split('\n')
             .map(|l| {
                 if l.is_empty() {
                     "  ".to_string()
@@ -215,6 +211,19 @@ impl Card {
             .iter()
             .any(|n| n.to_lowercase().contains(query_lower))
     }
+}
+
+pub(crate) fn normalize_notes_for_compare(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn sanitize_single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").trim().to_string()
 }
 
 fn patch_checkbox_in_raw_line(raw: &str, checked: bool, check_char: char) -> Option<String> {
@@ -312,6 +321,7 @@ impl Column {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardDoc {
+    pub has_bom: bool,
     pub line_ending: LineEnding,
     pub trailing_newline: bool,
     pub preamble: Vec<String>,

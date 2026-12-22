@@ -9,6 +9,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::ui::text_input::{utf8_to_utf16_offset, utf16_to_utf8_offset};
 use crate::ui::theme::Theme;
 
 actions!(
@@ -76,6 +77,7 @@ pub struct TextArea {
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     scroll_offset_y: Pixels,
+    scroll_to_cursor: bool,
     is_selecting: bool,
     theme: Theme,
 }
@@ -112,6 +114,7 @@ impl TextArea {
             last_bounds: None,
             last_line_height: px(20.0),
             scroll_offset_y: px(0.0),
+            scroll_to_cursor: false,
             is_selecting: false,
             theme,
         }
@@ -161,6 +164,7 @@ impl TextArea {
         let clamped = self.clamp_char_boundary(offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.scroll_to_cursor = true;
         cx.notify();
     }
 
@@ -175,6 +179,7 @@ impl TextArea {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.scroll_to_cursor = true;
         cx.notify();
     }
 
@@ -204,29 +209,11 @@ impl TextArea {
     }
 
     fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
-        let mut utf8_off = 0;
-        let mut utf16_acc = 0;
-        for ch in self.content.chars() {
-            if utf16_acc >= utf16_offset {
-                break;
-            }
-            utf16_acc += ch.len_utf16();
-            utf8_off += ch.len_utf8();
-        }
-        utf8_off
+        utf16_to_utf8_offset(&self.content, utf16_offset)
     }
 
     fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
-        let mut utf8_acc = 0;
-        let mut utf16_acc = 0;
-        for ch in self.content.chars() {
-            if utf8_acc >= utf8_offset {
-                break;
-            }
-            utf8_acc += ch.len_utf8();
-            utf16_acc += ch.len_utf16();
-        }
-        utf16_acc
+        utf8_to_utf16_offset(&self.content, utf8_offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -239,17 +226,10 @@ impl TextArea {
         a.min(b)..a.max(b)
     }
 
-    fn offset_from_utf16_in_str(&self, s: &str, utf16_off: usize) -> usize {
-        let mut utf8 = 0;
-        let mut utf16 = 0;
-        for ch in s.chars() {
-            if utf16 >= utf16_off {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8
+    fn clamp_range(&self, range: &Range<usize>) -> Range<usize> {
+        let a = self.clamp_char_boundary(range.start);
+        let b = self.clamp_char_boundary(range.end);
+        a.min(b)..a.max(b)
     }
 
     fn index_for_mouse_position(&self, pos: Point<Pixels>) -> usize {
@@ -452,6 +432,7 @@ impl TextArea {
             .unwrap_or(px(self.height_px));
         let max_scroll = (content_h - view_h).max(px(0.0));
         self.scroll_offset_y = (self.scroll_offset_y - delta.y).clamp(px(0.0), max_scroll);
+        self.scroll_to_cursor = false;
         cx.notify();
     }
 }
@@ -496,11 +477,12 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
+        let range = self.clamp_range(&raw_range);
 
         let clean = new_text.replace("\r\n", "\n").replace('\r', "\n");
         let mut updated = String::with_capacity(self.content.len() + clean.len());
@@ -513,6 +495,7 @@ impl EntityInputHandler for TextArea {
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_to_cursor = true;
 
         cx.emit(TextAreaEvent::Changed);
         cx.notify();
@@ -526,11 +509,12 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
+        let range = self.clamp_range(&raw_range);
 
         let clean = new_text.replace("\r\n", "\n").replace('\r', "\n");
         let mut updated = String::with_capacity(self.content.len() + clean.len());
@@ -547,8 +531,8 @@ impl EntityInputHandler for TextArea {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| {
-                let a = range.start + self.offset_from_utf16_in_str(&clean, r.start);
-                let b = range.start + self.offset_from_utf16_in_str(&clean, r.end);
+                let a = range.start + utf16_to_utf8_offset(&clean, r.start);
+                let b = range.start + utf16_to_utf8_offset(&clean, r.end);
                 a.min(b)..a.max(b)
             })
             .unwrap_or_else(|| {
@@ -556,6 +540,7 @@ impl EntityInputHandler for TextArea {
                 c..c
             });
         self.selection_reversed = false;
+        self.scroll_to_cursor = true;
         cx.notify();
     }
 
@@ -649,6 +634,7 @@ impl Element for TextAreaElement {
         let cursor_idx = area.cursor_offset();
         let marked_range = area.marked_range.clone();
         let mut scroll_y = area.scroll_offset_y;
+        let should_scroll_to_cursor = area.scroll_to_cursor;
 
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
@@ -735,11 +721,13 @@ impl Element for TextAreaElement {
         }
         let cursor_top = line_height * (cursor_line_idx as f32);
         let cursor_bottom = cursor_top + line_height;
-        if cursor_bottom - scroll_y > bounds.size.height {
-            scroll_y = (cursor_bottom - bounds.size.height).max(px(0.0));
-        }
-        if cursor_top < scroll_y {
-            scroll_y = cursor_top;
+        if should_scroll_to_cursor {
+            if cursor_bottom - scroll_y > bounds.size.height {
+                scroll_y = (cursor_bottom - bounds.size.height).max(px(0.0));
+            }
+            if cursor_top < scroll_y {
+                scroll_y = cursor_top;
+            }
         }
         let max_scroll = (line_height * (shaped_lines.len() as f32) - bounds.size.height).max(px(0.0));
         scroll_y = scroll_y.clamp(px(0.0), max_scroll);
@@ -849,6 +837,7 @@ impl Element for TextAreaElement {
             area.last_bounds = Some(bounds);
             area.last_line_height = lh;
             area.scroll_offset_y = scroll_y;
+            area.scroll_to_cursor = false;
         });
     }
 }

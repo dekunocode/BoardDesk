@@ -63,23 +63,9 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
 }
 
 pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings dir: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp = PathBuf::from(tmp_os);
-    if let Err(e) = fs::write(&tmp, json) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to write temp settings: {e}"));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to commit settings: {e}"));
-    }
-    Ok(())
+    crate::markdown::atomic_write_file(path, &json)
 }
 
 pub fn load_settings() -> AppSettings {
@@ -99,6 +85,8 @@ pub fn resolve_window_bounds(
         || !b.y.is_finite()
         || !b.width.is_finite()
         || !b.height.is_finite()
+        || b.x.abs() > 32_768.0
+        || b.y.abs() > 32_768.0
         || b.width <= 0.0
         || b.height <= 0.0
         || b.width > 16_384.0
@@ -113,10 +101,31 @@ pub fn resolve_window_bounds(
     }
     let cx = b.x + b.width * 0.5;
     let cy = b.y + b.height * 0.5;
-    let visible = displays
+    let &(dx, dy, dw, dh) = displays
         .iter()
-        .any(|&(dx, dy, dw, dh)| cx >= dx && cx <= dx + dw && cy >= dy && cy <= dy + dh);
-    if visible { Some(b) } else { None }
+        .find(|&&(dx, dy, dw, dh)| cx >= dx && cx <= dx + dw && cy >= dy && cy <= dy + dh)?;
+
+    // Fit within display and guarantee titlebar is always reachable on-screen.
+    if dw > 0.0 && dh > 0.0 {
+        b.width = b.width.min(dw).max(MIN_WINDOW_WIDTH.min(dw));
+        b.height = b.height.min(dh).max(MIN_WINDOW_HEIGHT.min(dh));
+        let max_x = (dx + dw - b.width).max(dx);
+        let max_y = (dy + dh - b.height).max(dy);
+        b.x = b.x.clamp(dx, max_x);
+        b.y = b.y.clamp(dy, max_y);
+    }
+    Some(b)
+}
+
+pub fn is_valid_bounds_for_save(b: &StoredWindowBounds) -> bool {
+    b.x.is_finite()
+        && b.y.is_finite()
+        && b.width.is_finite()
+        && b.height.is_finite()
+        && b.x > -10_000.0
+        && b.y > -10_000.0
+        && b.width >= MIN_WINDOW_WIDTH * 0.5
+        && b.height >= MIN_WINDOW_HEIGHT * 0.5
 }
 
 #[cfg(test)]
@@ -172,6 +181,59 @@ mod tests {
         let resolved = resolve_window_bounds(Some(small), &displays).unwrap();
         assert_eq!(resolved.width, MIN_WINDOW_WIDTH);
         assert_eq!(resolved.height, MIN_WINDOW_HEIGHT);
+
+        // Off-top titlebar (center inside display, y < 0) is clamped onto screen.
+        let off_top = StoredWindowBounds {
+            x: 100.0,
+            y: -300.0,
+            width: 1040.0,
+            height: 800.0,
+            maximized: false,
+        };
+        let clamped = resolve_window_bounds(Some(off_top), &displays).unwrap();
+        assert_eq!(clamped.y, 0.0);
+
+        // Oversized window is clamped to display size.
+        let huge = StoredWindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 2400.0,
+            height: 1400.0,
+            maximized: false,
+        };
+        let fitted = resolve_window_bounds(Some(huge), &displays).unwrap();
+        assert_eq!(fitted.width, 1920.0);
+        assert_eq!(fitted.height, 1080.0);
+
+        // NaN and minimized Windows sentinel (-32000) are rejected.
+        let nan_bounds = StoredWindowBounds {
+            x: f32::NAN,
+            y: 0.0,
+            width: 1040.0,
+            height: 640.0,
+            maximized: false,
+        };
+        assert_eq!(resolve_window_bounds(Some(nan_bounds), &displays), None);
+        let minimized = StoredWindowBounds {
+            x: -32000.0,
+            y: -32000.0,
+            width: 160.0,
+            height: 28.0,
+            maximized: false,
+        };
+        assert!(!is_valid_bounds_for_save(&minimized));
+        assert_eq!(resolve_window_bounds(Some(minimized), &displays), None);
+
+        // Multi-monitor negative X display is preserved.
+        let multi = [(-1920.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0)];
+        let left_mon = StoredWindowBounds {
+            x: -1600.0,
+            y: 100.0,
+            width: 1040.0,
+            height: 640.0,
+            maximized: false,
+        };
+        assert_eq!(resolve_window_bounds(Some(left_mon), &multi), Some(left_mon));
         let _ = fs::remove_dir_all(&dir);
     }
 }

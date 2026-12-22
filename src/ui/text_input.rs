@@ -198,29 +198,11 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
-        let mut utf8_off = 0;
-        let mut utf16_acc = 0;
-        for ch in self.content.chars() {
-            if utf16_acc >= utf16_offset {
-                break;
-            }
-            utf16_acc += ch.len_utf16();
-            utf8_off += ch.len_utf8();
-        }
-        utf8_off
+        utf16_to_utf8_offset(self.content.as_ref(), utf16_offset)
     }
 
     fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
-        let mut utf8_acc = 0;
-        let mut utf16_acc = 0;
-        for ch in self.content.chars() {
-            if utf8_acc >= utf8_offset {
-                break;
-            }
-            utf8_acc += ch.len_utf8();
-            utf16_acc += ch.len_utf16();
-        }
-        utf16_acc
+        utf8_to_utf16_offset(self.content.as_ref(), utf8_offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -233,17 +215,10 @@ impl TextInput {
         a.min(b)..a.max(b)
     }
 
-    fn offset_from_utf16_in_str(&self, s: &str, utf16_off: usize) -> usize {
-        let mut utf8 = 0;
-        let mut utf16 = 0;
-        for ch in s.chars() {
-            if utf16 >= utf16_off {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8
+    fn clamp_range(&self, range: &Range<usize>) -> Range<usize> {
+        let a = self.clamp_char_boundary(range.start);
+        let b = self.clamp_char_boundary(range.end);
+        a.min(b)..a.max(b)
     }
 
     fn index_for_mouse_position(&self, pos: Point<Pixels>) -> usize {
@@ -426,11 +401,12 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
+        let range = self.clamp_range(&raw_range);
 
         let clean = new_text.replace(['\r', '\n'], "");
         let mut updated = String::with_capacity(self.content.len() + clean.len());
@@ -456,32 +432,34 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
+        let range = self.clamp_range(&raw_range);
 
-        let mut updated = String::with_capacity(self.content.len() + new_text.len());
+        let clean = new_text.replace(['\r', '\n'], "");
+        let mut updated = String::with_capacity(self.content.len() + clean.len());
         updated.push_str(&self.content[..range.start]);
-        updated.push_str(new_text);
+        updated.push_str(&clean);
         updated.push_str(&self.content[range.end..]);
 
         self.content = updated.into();
-        self.marked_range = if new_text.is_empty() {
+        self.marked_range = if clean.is_empty() {
             None
         } else {
-            Some(range.start..range.start + new_text.len())
+            Some(range.start..range.start + clean.len())
         };
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| {
-                let a = range.start + self.offset_from_utf16_in_str(new_text, r.start);
-                let b = range.start + self.offset_from_utf16_in_str(new_text, r.end);
+                let a = range.start + utf16_to_utf8_offset(&clean, r.start);
+                let b = range.start + utf16_to_utf8_offset(&clean, r.end);
                 a.min(b)..a.max(b)
             })
             .unwrap_or_else(|| {
-                let c = range.start + new_text.len();
+                let c = range.start + clean.len();
                 c..c
             });
         self.selection_reversed = false;
@@ -587,13 +565,15 @@ impl Element for InputTextElement {
         };
 
         let runs = if !is_empty && let Some(mk) = marked_range {
+            let mk_start = mk.start.min(display_text.len());
+            let mk_end = mk.end.min(display_text.len()).max(mk_start);
             vec![
                 TextRun {
-                    len: mk.start,
+                    len: mk_start,
                     ..base_run.clone()
                 },
                 TextRun {
-                    len: mk.end.saturating_sub(mk.start),
+                    len: mk_end.saturating_sub(mk_start),
                     underline: Some(UnderlineStyle {
                         color: Some(self.accent),
                         thickness: px(1.5),
@@ -602,7 +582,7 @@ impl Element for InputTextElement {
                     ..base_run.clone()
                 },
                 TextRun {
-                    len: display_text.len().saturating_sub(mk.end),
+                    len: display_text.len().saturating_sub(mk_end),
                     ..base_run
                 },
             ]
@@ -782,5 +762,57 @@ impl Render for TextInput {
                         placeholder_color: self.theme.text_muted,
                     }),
             )
+    }
+}
+
+pub(crate) fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
+    let mut utf8_off = 0;
+    let mut utf16_acc = 0;
+    for ch in s.chars() {
+        if utf16_acc >= utf16_offset {
+            break;
+        }
+        utf16_acc += ch.len_utf16();
+        utf8_off += ch.len_utf8();
+    }
+    utf8_off
+}
+
+pub(crate) fn utf8_to_utf16_offset(s: &str, utf8_offset: usize) -> usize {
+    let mut utf8_acc = 0;
+    let mut utf16_acc = 0;
+    for ch in s.chars() {
+        if utf8_acc >= utf8_offset {
+            break;
+        }
+        utf8_acc += ch.len_utf8();
+        utf16_acc += ch.len_utf16();
+    }
+    utf16_acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_utf8_conversions_handle_ascii_japanese_and_emoji_surrogate_pairs() {
+        // "A" (1B/1u16), "あ" (3B/1u16), "🚀" (4B/2u16), "漢" (3B/1u16)
+        let s = "Aあ🚀漢";
+        assert_eq!(utf8_to_utf16_offset(s, 0), 0);
+        assert_eq!(utf8_to_utf16_offset(s, 1), 1); // after 'A'
+        assert_eq!(utf8_to_utf16_offset(s, 4), 2); // after 'あ'
+        assert_eq!(utf8_to_utf16_offset(s, 8), 4); // after '🚀' (surrogate pair = 2)
+        assert_eq!(utf8_to_utf16_offset(s, 11), 5); // end
+
+        assert_eq!(utf16_to_utf8_offset(s, 0), 0);
+        assert_eq!(utf16_to_utf8_offset(s, 1), 1);
+        assert_eq!(utf16_to_utf8_offset(s, 2), 4);
+        // Mid-surrogate (3) rounds cleanly to next char boundary (8) without panicking.
+        assert!(s.is_char_boundary(utf16_to_utf8_offset(s, 3)));
+        assert_eq!(utf16_to_utf8_offset(s, 4), 8);
+        assert_eq!(utf16_to_utf8_offset(s, 5), 11);
+        // Out-of-bounds clamps to string end.
+        assert_eq!(utf16_to_utf8_offset(s, 999), 11);
     }
 }

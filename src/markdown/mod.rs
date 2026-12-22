@@ -53,13 +53,13 @@ impl BoardDoc {
         raw_input: &str,
         done_auto_check: bool,
     ) -> Option<u64> {
-        let trimmed = raw_input.trim();
+        let trimmed = model::sanitize_single_line(raw_input);
         if trimmed.is_empty() || col_idx >= self.columns.len() {
             return None;
         }
-        let (title, tags, priority, due) = parse_inline_metadata(trimmed);
+        let (title, tags, priority, due) = parse_inline_metadata(&trimmed);
         let final_title = if title.is_empty() {
-            trimmed.to_string()
+            trimmed
         } else {
             title
         };
@@ -87,7 +87,7 @@ impl BoardDoc {
         let Some(card) = self.card_by_id_mut(card_id) else {
             return false;
         };
-        let title_trimmed = title.trim().to_string();
+        let title_trimmed = model::sanitize_single_line(&title);
         if title_trimmed.is_empty() {
             return false;
         }
@@ -95,7 +95,8 @@ impl BoardDoc {
             || card.tags != tags
             || card.priority != priority
             || card.due != due;
-        let notes_changed = card.notes_text() != notes_text.replace("\r\n", "\n").trim_end_matches('\n');
+        let notes_changed =
+            card.notes_text() != model::normalize_notes_for_compare(notes_text);
         let checked_changed = card.checked != checked;
 
         if !meta_changed && !notes_changed && !checked_changed {
@@ -215,7 +216,7 @@ impl BoardDoc {
     }
 
     pub fn add_column(&mut self, name: &str) -> Option<usize> {
-        let trimmed = name.trim();
+        let trimmed = model::sanitize_single_line(name);
         if trimmed.is_empty() {
             return None;
         }
@@ -235,22 +236,22 @@ impl BoardDoc {
         self.columns.push(Column {
             id,
             raw_heading: format!("## {trimmed}"),
-            name: trimmed.to_string(),
+            name: trimmed,
             items: vec![ColumnItem::RawLines(vec![String::new()])],
         });
         Some(self.columns.len() - 1)
     }
 
     pub fn rename_column(&mut self, col_idx: usize, new_name: &str) -> bool {
-        let trimmed = new_name.trim();
+        let trimmed = model::sanitize_single_line(new_name);
         let Some(col) = self.columns.get_mut(col_idx) else {
             return false;
         };
         if trimmed.is_empty() || col.name == trimmed {
             return false;
         }
-        col.name = trimmed.to_string();
         col.raw_heading = format!("## {trimmed}");
+        col.name = trimmed;
         true
     }
 
@@ -558,5 +559,146 @@ author: deku
         assert_eq!(reparsed_c2.title, "Updated Card 2");
         assert_eq!(reparsed_c2.notes_text(), "Line A\n\nLine B");
         assert_eq!(serialize_board(&reparsed), serialized);
+    }
+
+    #[test]
+    fn utf8_bom_frontmatter_and_first_column_roundtrip() {
+        let md_fm = "\u{FEFF}---\r\ntitle: BOMテスト\r\nfake: \"## not a column\"\r\n- [ ] not a card\r\n---\r\n\r\n## Todo\r\n- [ ] 設計レビュー12 #設計 !high\r\n";
+        let doc = parse_board(md_fm);
+        assert!(doc.has_bom);
+        assert_eq!(doc.columns.len(), 1);
+        assert_eq!(doc.columns[0].name, "Todo");
+        assert_eq!(doc.columns[0].card_count(), 1);
+        let c0 = doc.columns[0].card_at(0).unwrap();
+        assert_eq!(c0.title, "設計レビュー12");
+        assert_eq!(c0.tags, vec!["設計"]);
+        assert_eq!(serialize_board(&doc), md_fm);
+
+        // BOM directly before first column heading (no frontmatter).
+        let md_col = "\u{FEFF}## Todo\n- [ ] Task A\n";
+        let doc2 = parse_board(md_col);
+        assert!(doc2.has_bom);
+        assert_eq!(doc2.columns.len(), 1);
+        assert_eq!(doc2.columns[0].name, "Todo");
+        assert_eq!(serialize_board(&doc2), md_col);
+    }
+
+    #[test]
+    fn non_ascii_14byte_token_does_not_panic_and_japanese_commas_parse() {
+        // "設計レビュー12" is 14 UTF-8 bytes (4*3 + 2 = 14) and used to panic in parse_due_token!
+        let (title, tags, prio, due) =
+            parse_inline_metadata("設計レビュー12 タスク一覧!! #サーバー #日本語 !high");
+        assert_eq!(title, "設計レビュー12 タスク一覧!!");
+        assert_eq!(tags, vec!["サーバー", "日本語"]);
+        assert_eq!(prio, Some(Priority::High));
+        assert_eq!(due, None);
+
+        // Japanese comma & fullwidth comma tag separators
+        assert_eq!(
+            parse_tags_field("#設計、#サーバー，#UI #qa"),
+            vec!["設計", "サーバー", "UI", "qa"]
+        );
+        // Mixed-case due prefix
+        assert_eq!(
+            validate_due_field("Due:2026-12-31").unwrap().as_deref(),
+            Some("2026-12-31")
+        );
+    }
+
+    #[test]
+    fn edge_case_unclosed_hr_inline_backticks_csharp_heading_empty_and_duplicate_cols() {
+        let md = "\
+---
+
+```inline``` code span should not swallow columns
+
+## C#
+
+## Todo
+
+- [ ] First #a
+
+## Todo
+
+- [ ] Second #b
+
+## Empty
+";
+        let mut doc = parse_board(md);
+        let names: Vec<&str> = doc.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["C#", "Todo", "Todo", "Empty"]);
+        assert_eq!(doc.columns[0].card_count(), 0);
+        assert_eq!(doc.columns[1].card_count(), 1);
+        assert_eq!(doc.columns[2].card_count(), 1);
+        assert_eq!(doc.columns[3].card_count(), 0);
+        assert_eq!(serialize_board(&doc), md);
+
+        // Newlines in card title / column name are sanitized so Markdown cannot be corrupted.
+        let id = doc
+            .add_card(3, "Line1\n## Injected\r\n- [ ] Evil", false)
+            .unwrap();
+        let added = doc.find_card(id).unwrap().2;
+        assert!(!added.title.contains('\n'));
+        assert!(!added.title.contains('\r'));
+        let reparsed = parse_board(&serialize_board(&doc));
+        assert_eq!(reparsed.columns.len(), 4);
+        assert_eq!(reparsed.columns[3].card_count(), 1);
+
+        // Trailing whitespace-only notes should not trigger spurious update_card dirty return.
+        assert!(!doc.update_card(
+            id,
+            reparsed.columns[3].card_at(0).unwrap().title.clone(),
+            vec![],
+            None,
+            None,
+            "   \n\t\n",
+            false
+        ));
+    }
+
+    #[test]
+    fn history_boundaries_and_dnd_empty_column_same_column_reorder() {
+        let mut doc = parse_board("## Todo\n- [ ] A\n- [ ] B\n- [ ] C\n\n## Empty\n\n## Done\n");
+        let mut h = History::new(2);
+        assert!(h.undo(doc.clone()).is_none());
+        assert!(h.redo(doc.clone()).is_none());
+
+        // Push 3 snapshots into max_depth=2 -> oldest evicted.
+        let s0 = doc.clone();
+        h.push(s0);
+        let a = doc.columns[0].card_at(0).unwrap().id;
+        let b = doc.columns[0].card_at(1).unwrap().id;
+        let c = doc.columns[0].card_at(2).unwrap().id;
+
+        // No-op same-column moves return false.
+        assert!(!doc.move_card(a, 0, Some(0), true));
+        assert!(!doc.move_card(a, 0, Some(1), true));
+        assert!(!doc.move_card(c, 0, None, true));
+
+        // Move A to empty column (Empty)
+        h.push(doc.clone());
+        assert!(doc.move_card(a, 1, None, true));
+        assert_eq!(doc.columns[1].card_count(), 1);
+        assert!(!doc.columns[1].card_at(0).unwrap().checked);
+
+        // Move A from Empty to Done with done_auto_check=true -> auto-checked
+        h.push(doc.clone());
+        assert!(doc.move_card(a, 2, None, true));
+        assert!(doc.columns[2].card_at(0).unwrap().checked);
+
+        // Undo 2 times reaches limit (only 2 snapshots retained due to max_depth=2).
+        doc = h.undo(doc).unwrap();
+        assert_eq!(doc.columns[1].card_count(), 1);
+        doc = h.undo(doc).unwrap();
+        assert_eq!(doc.columns[0].card_count(), 3);
+        assert!(h.undo(doc.clone()).is_none());
+
+        // Same-column reorder B after C (target_card_idx = None)
+        assert!(doc.move_card(b, 0, None, true));
+        let titles: Vec<&str> = doc.columns[0].cards().map(|x| x.title.as_str()).collect();
+        assert_eq!(titles, vec!["A", "C", "B"]);
+        // New push clears redo stack.
+        h.push(doc.clone());
+        assert!(!h.can_redo());
     }
 }

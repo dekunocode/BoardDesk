@@ -30,11 +30,22 @@ pub fn serialize_board(doc: &BoardDoc) -> String {
     lines.extend(doc.epilogue.iter().cloned());
 
     if lines.is_empty() {
-        return String::new();
+        return if doc.has_bom {
+            "\u{FEFF}".to_string()
+        } else {
+            String::new()
+        };
     }
 
     let sep = doc.line_ending.as_str();
-    let mut out = lines.join(sep);
+    let mut out = if doc.has_bom {
+        let mut s = String::with_capacity(3 + lines.len() * 16);
+        s.push('\u{FEFF}');
+        s.push_str(&lines.join(sep));
+        s
+    } else {
+        lines.join(sep)
+    };
     if doc.trailing_newline {
         out.push_str(sep);
     }
@@ -71,24 +82,27 @@ pub fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
         return Err(format!("Failed to write temp file: {e}"));
     }
 
-    // Retry briefly on Windows in case OneDrive or Defender briefly holds a lock on rename.
-    let mut last_err = None;
-    for attempt in 0..4 {
+    // Retry with backoff on Windows in case OneDrive or Defender briefly holds a lock on rename.
+    const BACKOFF_MS: [u64; 7] = [25, 50, 75, 100, 150, 200, 250];
+    let mut delays = BACKOFF_MS.iter().copied();
+    let last_err = loop {
         match fs::rename(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                last_err = Some(e);
-                if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(25));
+                let is_retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                if is_retryable && let Some(ms) = delays.next() {
+                    std::thread::sleep(Duration::from_millis(ms));
+                } else {
+                    break e;
                 }
             }
         }
-    }
+    };
 
     let _ = fs::remove_file(&tmp_path);
     Err(format!(
-        "Failed to commit atomic save to {}: {}",
-        path.display(),
-        last_err.map(|e| e.to_string()).unwrap_or_default()
+        "Failed to commit atomic save to {}: {last_err}",
+        path.display()
     ))
 }
