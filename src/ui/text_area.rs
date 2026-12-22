@@ -124,6 +124,10 @@ impl TextArea {
         &self.content
     }
 
+    pub fn has_marked_text(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -374,14 +378,24 @@ impl TextArea {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
         cx.emit(TextAreaEvent::Submit);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            cx.notify();
+            return;
+        }
         cx.emit(TextAreaEvent::Escape);
     }
 

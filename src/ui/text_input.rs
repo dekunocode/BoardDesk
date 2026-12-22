@@ -113,6 +113,10 @@ impl TextInput {
         self.content.as_ref()
     }
 
+    pub fn has_marked_text(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         let len = self.content.len();
@@ -320,10 +324,17 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
         cx.emit(TextInputEvent::Submit);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            cx.notify();
+            return;
+        }
         cx.emit(TextInputEvent::Escape);
     }
 

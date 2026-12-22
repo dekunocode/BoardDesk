@@ -36,17 +36,45 @@ actions!(
         EditCard,
         ToggleCardDone,
         DeleteSelectedCard,
+        AddColumn,
+        RenameColumn,
+        ToggleDoneCollapse,
         FocusSearch,
+        FilterPriorityHigh,
+        FilterPriorityMed,
+        FilterPriorityLow,
+        FilterPriorityClear,
+        OpenFile,
+        NewFile,
+        OpenExternalEditor,
+        ToggleTheme,
         UndoAction,
         RedoAction,
         CloseOverlay,
         ToggleHelp,
+        DrawerNextField,
+        DrawerPrevField,
+        DrawerSave,
+        DrawerPriorityNone,
+        DrawerPriorityHigh,
+        DrawerPriorityMed,
+        DrawerPriorityLow,
+        DrawerToggleDone,
+        DrawerDueToday,
+        DrawerDueClear,
+        DrawerPrevColumn,
+        DrawerNextColumn,
+        DrawerDeleteCard,
     ]
 );
 
 pub fn register_key_bindings(cx: &mut App) {
-    let nav_ctx = Some("BoardDesk && !BdTextInput && !BdTextArea");
+    let nav_ctx = Some("BoardDesk && !BdTextInput && !BdTextArea && !BdCardDrawer");
+    let board_no_drawer_ctx = Some("BoardDesk && !BdCardDrawer");
+    let board_ctx = Some("BoardDesk");
+    let drawer_ctx = Some("BdCardDrawer");
     cx.bind_keys([
+        // Board navigation & reorder
         KeyBinding::new("h", NavLeft, nav_ctx),
         KeyBinding::new("left", NavLeft, nav_ctx),
         KeyBinding::new("l", NavRight, nav_ctx),
@@ -57,25 +85,122 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("down", NavDown, nav_ctx),
         KeyBinding::new("shift-h", MoveCardLeft, nav_ctx),
         KeyBinding::new("shift-left", MoveCardLeft, nav_ctx),
+        KeyBinding::new("alt-left", MoveCardLeft, nav_ctx),
         KeyBinding::new("shift-l", MoveCardRight, nav_ctx),
         KeyBinding::new("shift-right", MoveCardRight, nav_ctx),
+        KeyBinding::new("alt-right", MoveCardRight, nav_ctx),
         KeyBinding::new("shift-k", MoveCardUp, nav_ctx),
         KeyBinding::new("shift-up", MoveCardUp, nav_ctx),
+        KeyBinding::new("alt-up", MoveCardUp, nav_ctx),
         KeyBinding::new("shift-j", MoveCardDown, nav_ctx),
         KeyBinding::new("shift-down", MoveCardDown, nav_ctx),
+        KeyBinding::new("alt-down", MoveCardDown, nav_ctx),
+        // Board card & column actions
         KeyBinding::new("n", NewCard, nav_ctx),
         KeyBinding::new("enter", EditCard, nav_ctx),
+        KeyBinding::new("e", EditCard, nav_ctx),
         KeyBinding::new("space", ToggleCardDone, nav_ctx),
         KeyBinding::new("delete", DeleteSelectedCard, nav_ctx),
         KeyBinding::new("d", DeleteSelectedCard, nav_ctx),
+        KeyBinding::new("c", AddColumn, nav_ctx),
+        KeyBinding::new("r", RenameColumn, nav_ctx),
+        KeyBinding::new("x", ToggleDoneCollapse, nav_ctx),
+        // Board filters & history
         KeyBinding::new("/", FocusSearch, nav_ctx),
+        KeyBinding::new("1", FilterPriorityHigh, nav_ctx),
+        KeyBinding::new("2", FilterPriorityMed, nav_ctx),
+        KeyBinding::new("3", FilterPriorityLow, nav_ctx),
+        KeyBinding::new("0", FilterPriorityClear, nav_ctx),
         KeyBinding::new("?", ToggleHelp, nav_ctx),
         KeyBinding::new("ctrl-z", UndoAction, nav_ctx),
         KeyBinding::new("ctrl-y", RedoAction, nav_ctx),
         KeyBinding::new("ctrl-shift-z", RedoAction, nav_ctx),
-        KeyBinding::new("ctrl-f", FocusSearch, Some("BoardDesk")),
-        KeyBinding::new("escape", CloseOverlay, Some("BoardDesk")),
+        // Board app actions (outside card drawer)
+        KeyBinding::new("f1", ToggleHelp, board_no_drawer_ctx),
+        KeyBinding::new("ctrl-o", OpenFile, board_no_drawer_ctx),
+        KeyBinding::new("ctrl-n", NewFile, board_no_drawer_ctx),
+        KeyBinding::new("ctrl-e", OpenExternalEditor, board_no_drawer_ctx),
+        // Global board shortcuts
+        KeyBinding::new("ctrl-f", FocusSearch, board_ctx),
+        KeyBinding::new("ctrl-t", ToggleTheme, board_ctx),
+        KeyBinding::new("escape", CloseOverlay, board_ctx),
+        // Edit Card drawer shortcuts (active even while editing text fields)
+        KeyBinding::new("tab", DrawerNextField, drawer_ctx),
+        KeyBinding::new("shift-tab", DrawerPrevField, drawer_ctx),
+        KeyBinding::new("ctrl-enter", DrawerSave, drawer_ctx),
+        KeyBinding::new("alt-0", DrawerPriorityNone, drawer_ctx),
+        KeyBinding::new("alt-1", DrawerPriorityHigh, drawer_ctx),
+        KeyBinding::new("alt-2", DrawerPriorityMed, drawer_ctx),
+        KeyBinding::new("alt-3", DrawerPriorityLow, drawer_ctx),
+        KeyBinding::new("alt-d", DrawerToggleDone, drawer_ctx),
+        KeyBinding::new("alt-t", DrawerDueToday, drawer_ctx),
+        KeyBinding::new("alt-shift-t", DrawerDueClear, drawer_ctx),
+        KeyBinding::new("alt-left", DrawerPrevColumn, drawer_ctx),
+        KeyBinding::new("alt-right", DrawerNextColumn, drawer_ctx),
+        KeyBinding::new("ctrl-delete", DrawerDeleteCard, drawer_ctx),
     ]);
+}
+
+pub(crate) fn step_column_index(current: usize, col_count: usize, delta: isize) -> Option<usize> {
+    if col_count == 0 {
+        return None;
+    }
+    let cur = current.min(col_count - 1);
+    let next = (cur as isize + delta).clamp(0, col_count as isize - 1) as usize;
+    (next != cur).then_some(next)
+}
+
+pub(crate) fn step_visible_card(
+    visible_ids: &[u64],
+    current_id: Option<u64>,
+    delta: isize,
+) -> Option<u64> {
+    if visible_ids.is_empty() {
+        return None;
+    }
+    let cur = current_id.and_then(|id| visible_ids.iter().position(|&v| v == id));
+    let next_idx = match cur {
+        Some(i) => (i as isize + delta).clamp(0, visible_ids.len() as isize - 1) as usize,
+        None => 0,
+    };
+    Some(visible_ids[next_idx])
+}
+
+pub(crate) fn compute_vertical_reorder_slot(
+    doc: &BoardDoc,
+    col_idx: usize,
+    visible_ids: &[u64],
+    card_id: u64,
+    delta: isize,
+) -> Option<usize> {
+    if delta == 0 {
+        return None;
+    }
+    let vis_pos = visible_ids.iter().position(|&id| id == card_id)?;
+    if delta < 0 {
+        let prev_id = visible_ids[vis_pos.checked_sub(1)?];
+        let (found_col, idx, _) = doc.find_card(prev_id)?;
+        (found_col == col_idx).then_some(idx)
+    } else {
+        let &next_id = visible_ids.get(vis_pos + 1)?;
+        let (found_col, idx, _) = doc.find_card(next_id)?;
+        (found_col == col_idx).then_some(idx + 1)
+    }
+}
+
+pub(crate) fn cycle_focus_index(
+    current: Option<usize>,
+    field_count: usize,
+    delta: isize,
+) -> Option<usize> {
+    if field_count == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(i) => ((i as isize + delta).rem_euclid(field_count as isize)) as usize,
+        None if delta >= 0 => 0,
+        None => field_count - 1,
+    })
 }
 
 #[derive(Clone)]
@@ -108,6 +233,7 @@ impl Render for DragGhost {
 
 struct CardEditorState {
     card_id: u64,
+    panel_focus: FocusHandle,
     checked: bool,
     priority: Option<Priority>,
     title_input: Entity<TextInput>,
@@ -116,6 +242,24 @@ struct CardEditorState {
     notes_area: Entity<TextArea>,
     error_msg: Option<String>,
     _subs: Vec<Subscription>,
+}
+
+impl CardEditorState {
+    fn field_focus_handles(&self, cx: &App) -> [FocusHandle; 4] {
+        [
+            self.title_input.read(cx).focus_handle(cx),
+            self.tags_input.read(cx).focus_handle(cx),
+            self.due_input.read(cx).focus_handle(cx),
+            self.notes_area.read(cx).focus_handle(cx),
+        ]
+    }
+
+    fn has_marked_text(&self, cx: &App) -> bool {
+        self.title_input.read(cx).has_marked_text()
+            || self.tags_input.read(cx).has_marked_text()
+            || self.due_input.read(cx).has_marked_text()
+            || self.notes_area.read(cx).has_marked_text()
+    }
 }
 
 enum InlineInputMode {
@@ -697,6 +841,10 @@ impl BoardView {
         if col_idx >= self.doc.columns.len() || self.is_modal_blocking() {
             return;
         }
+        if self.is_col_collapsed(col_idx) {
+            self.settings.done_collapsed = false;
+            save_settings(&self.settings);
+        }
         self.selected_col = col_idx;
         let theme = self.theme;
         let input = cx.new(|cx| {
@@ -736,6 +884,10 @@ impl BoardView {
             return;
         }
         let current_name = col.name.clone();
+        if self.is_col_collapsed(col_idx) {
+            self.settings.done_collapsed = false;
+            save_settings(&self.settings);
+        }
         let theme = self.theme;
         let input = cx.new(|cx| {
             let mut ti = TextInput::new("bd-rename-col", "Column name", current_name, 26.0, theme, cx);
@@ -888,7 +1040,14 @@ impl BoardView {
             |this, _, ev: &TextInputEvent, window, cx| match ev {
                 TextInputEvent::Submit => this.save_card_editor(window, cx),
                 TextInputEvent::Escape => this.close_card_editor(window, cx),
-                TextInputEvent::Changed => {}
+                TextInputEvent::Changed => {
+                    if let Some(ed) = &mut this.editor
+                        && ed.error_msg.is_some()
+                    {
+                        ed.error_msg = None;
+                        cx.notify();
+                    }
+                }
             },
         );
         let sub_tags = cx.subscribe_in(
@@ -907,7 +1066,9 @@ impl BoardView {
                 TextInputEvent::Submit => this.save_card_editor(window, cx),
                 TextInputEvent::Escape => this.close_card_editor(window, cx),
                 TextInputEvent::Changed => {
-                    if let Some(ed) = &mut this.editor {
+                    if let Some(ed) = &mut this.editor
+                        && ed.error_msg.is_some()
+                    {
                         ed.error_msg = None;
                         cx.notify();
                     }
@@ -926,6 +1087,7 @@ impl BoardView {
 
         self.editor = Some(CardEditorState {
             card_id,
+            panel_focus: cx.focus_handle(),
             checked,
             priority,
             title_input,
@@ -1006,15 +1168,120 @@ impl BoardView {
         window.focus(&self.focus_handle, cx);
     }
 
+    fn cycle_drawer_field(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = &self.editor else {
+            return;
+        };
+        if ed.has_marked_text(cx) {
+            return;
+        }
+        let handles = ed.field_focus_handles(cx);
+        let current = handles.iter().position(|h| h.is_focused(window));
+        if let Some(next_idx) = cycle_focus_index(current, handles.len(), delta) {
+            window.focus(&handles[next_idx], cx);
+            cx.notify();
+        }
+    }
+
+    fn set_drawer_priority(&mut self, prio: Option<Priority>, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            ed.priority = prio;
+            cx.notify();
+        }
+    }
+
+    fn toggle_drawer_done(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            ed.checked = !ed.checked;
+            cx.notify();
+        }
+    }
+
+    fn set_drawer_due_today(&mut self, cx: &mut Context<Self>) {
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        if let Some(ed) = &mut self.editor {
+            ed.due_input.update(cx, |i, cx| i.set_text(today, cx));
+            ed.error_msg = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_drawer_due(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.editor {
+            ed.due_input.update(cx, |i, cx| i.set_text("", cx));
+            ed.error_msg = None;
+            cx.notify();
+        }
+    }
+
+    fn move_drawer_card_to_column(&mut self, dst_col: usize, cx: &mut Context<Self>) {
+        let Some(card_id) = self.editor.as_ref().map(|ed| ed.card_id) else {
+            return;
+        };
+        let Some(col_name) = self.doc.columns.get(dst_col).map(|c| c.name.clone()) else {
+            return;
+        };
+        let prev_checked = self.doc.find_card(card_id).map(|(_, _, c)| c.checked);
+        let mut moved = false;
+        self.mutate_board(None, cx, |doc, done_sync| {
+            moved = doc.move_card(card_id, dst_col, None, done_sync);
+            moved
+        });
+        if moved {
+            if let Some((_, _, updated)) = self.doc.find_card(card_id)
+                && prev_checked != Some(updated.checked)
+                && let Some(ed) = &mut self.editor
+            {
+                ed.checked = updated.checked;
+            }
+            self.selected_col = dst_col;
+            self.show_toast(format!("Moved to {col_name}"), cx);
+        }
+    }
+
+    fn shift_drawer_column(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(card_id) = self.editor.as_ref().map(|ed| ed.card_id) else {
+            return;
+        };
+        let Some((cur_col, _, _)) = self.doc.find_card(card_id) else {
+            return;
+        };
+        if let Some(dst_col) = step_column_index(cur_col, self.doc.columns.len(), delta) {
+            self.move_drawer_card_to_column(dst_col, cx);
+        }
+    }
+
+    fn toggle_priority_filter(&mut self, prio: Option<Priority>, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.active_priority_filter = match prio {
+            Some(p) if self.active_priority_filter == Some(p) => None,
+            other => other,
+        };
+        self.clamp_selection(cx);
+        cx.notify();
+    }
+
+    fn toggle_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() || self.is_dialog_open {
+            return;
+        }
+        self.show_help = !self.show_help;
+        if self.show_help {
+            self.inline_mode = InlineInputMode::None;
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     // --- Keyboard Action Handlers ---
 
     fn nav_horizontal(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.doc.columns.is_empty() || self.is_modal_blocking() {
+        if self.is_modal_blocking() {
             return;
         }
-        let len = self.doc.columns.len() as isize;
-        let next = (self.selected_col as isize + delta).clamp(0, len - 1) as usize;
-        if next != self.selected_col {
+        if let Some(next) = step_column_index(self.selected_col, self.doc.columns.len(), delta) {
             self.selected_col = next;
             let visible = self.visible_card_ids_in_col(next, cx);
             self.selected_card_id = visible.first().copied();
@@ -1027,19 +1294,11 @@ impl BoardView {
             return;
         }
         let visible = self.visible_card_ids_in_col(self.selected_col, cx);
-        if visible.is_empty() {
-            self.selected_card_id = None;
-            return;
+        let next = step_visible_card(&visible, self.selected_card_id, delta);
+        if next != self.selected_card_id {
+            self.selected_card_id = next;
+            cx.notify();
         }
-        let cur = self
-            .selected_card_id
-            .and_then(|id| visible.iter().position(|&v| v == id));
-        let next_idx = match cur {
-            Some(i) => (i as isize + delta).clamp(0, visible.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.selected_card_id = Some(visible[next_idx]);
-        cx.notify();
     }
 
     fn move_selected_card_horizontal(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1052,11 +1311,9 @@ impl BoardView {
         let Some((col_idx, _, _)) = self.doc.find_card(card_id) else {
             return;
         };
-        let target_col = col_idx as isize + delta;
-        if target_col < 0 || target_col >= self.doc.columns.len() as isize {
+        let Some(dst) = step_column_index(col_idx, self.doc.columns.len(), delta) else {
             return;
-        }
-        let dst = target_col as usize;
+        };
         self.mutate_board(None, cx, |doc, done_sync| {
             doc.move_card(card_id, dst, None, done_sync)
         });
@@ -1077,21 +1334,9 @@ impl BoardView {
             return;
         };
         let visible_ids = self.visible_card_ids_in_col(col_idx, cx);
-        let Some(vis_pos) = visible_ids.iter().position(|&id| id == card_id) else {
-            return;
-        };
-        let target_idx = if delta < 0 {
-            vis_pos
-                .checked_sub(1)
-                .and_then(|p| self.doc.find_card(visible_ids[p]))
-                .map(|(_, idx, _)| idx)
-        } else {
-            visible_ids
-                .get(vis_pos + 1)
-                .and_then(|&id| self.doc.find_card(id))
-                .map(|(_, idx, _)| idx + 1)
-        };
-        let Some(dst_idx) = target_idx else {
+        let Some(dst_idx) =
+            compute_vertical_reorder_slot(&self.doc, col_idx, &visible_ids, card_id, delta)
+        else {
             return;
         };
         self.mutate_board(None, cx, |doc, done_sync| {
@@ -1171,15 +1416,99 @@ impl BoardView {
         }
     }
 
-    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.is_dialog_open {
+    fn on_add_column(&mut self, _: &AddColumn, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_add_column(window, cx);
+    }
+
+    fn on_rename_column(&mut self, _: &RenameColumn, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_rename_column(self.selected_col, window, cx);
+    }
+
+    fn on_toggle_done_collapse(
+        &mut self,
+        _: &ToggleDoneCollapse,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_modal_blocking() {
             return;
         }
-        self.show_help = false;
+        self.toggle_done_collapsed(cx);
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
         self.inline_mode = InlineInputMode::None;
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    fn on_filter_priority_high(
+        &mut self,
+        _: &FilterPriorityHigh,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_priority_filter(Some(Priority::High), cx);
+    }
+
+    fn on_filter_priority_med(
+        &mut self,
+        _: &FilterPriorityMed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_priority_filter(Some(Priority::Med), cx);
+    }
+
+    fn on_filter_priority_low(
+        &mut self,
+        _: &FilterPriorityLow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_priority_filter(Some(Priority::Low), cx);
+    }
+
+    fn on_filter_priority_clear(
+        &mut self,
+        _: &FilterPriorityClear,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_priority_filter(None, cx);
+    }
+
+    fn on_open_file(&mut self, _: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_modal_blocking() {
+            self.trigger_open_file_dialog(cx);
+        }
+    }
+
+    fn on_new_file(&mut self, _: &NewFile, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_modal_blocking() {
+            self.trigger_new_file_dialog(cx);
+        }
+    }
+
+    fn on_open_external_editor(
+        &mut self,
+        _: &OpenExternalEditor,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_modal_blocking() {
+            self.open_in_external_editor(cx);
+        }
+    }
+
+    fn on_toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_dialog_open {
+            self.toggle_theme(cx);
+        }
     }
 
     fn on_undo(&mut self, _: &UndoAction, _: &mut Window, cx: &mut Context<Self>) {
@@ -1218,14 +1547,122 @@ impl BoardView {
     }
 
     fn on_toggle_help(&mut self, _: &ToggleHelp, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.is_dialog_open {
+        self.toggle_help(window, cx);
+    }
+
+    fn on_drawer_next_field(
+        &mut self,
+        _: &DrawerNextField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_drawer_field(1, window, cx);
+    }
+
+    fn on_drawer_prev_field(
+        &mut self,
+        _: &DrawerPrevField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cycle_drawer_field(-1, window, cx);
+    }
+
+    fn on_drawer_save(&mut self, _: &DrawerSave, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.as_ref().is_some_and(|ed| ed.has_marked_text(cx)) {
             return;
         }
-        self.show_help = !self.show_help;
-        if !self.show_help {
-            window.focus(&self.focus_handle, cx);
-        }
-        cx.notify();
+        self.save_card_editor(window, cx);
+    }
+
+    fn on_drawer_priority_none(
+        &mut self,
+        _: &DrawerPriorityNone,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_drawer_priority(None, cx);
+    }
+
+    fn on_drawer_priority_high(
+        &mut self,
+        _: &DrawerPriorityHigh,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_drawer_priority(Some(Priority::High), cx);
+    }
+
+    fn on_drawer_priority_med(
+        &mut self,
+        _: &DrawerPriorityMed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_drawer_priority(Some(Priority::Med), cx);
+    }
+
+    fn on_drawer_priority_low(
+        &mut self,
+        _: &DrawerPriorityLow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_drawer_priority(Some(Priority::Low), cx);
+    }
+
+    fn on_drawer_toggle_done(
+        &mut self,
+        _: &DrawerToggleDone,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_drawer_done(cx);
+    }
+
+    fn on_drawer_due_today(
+        &mut self,
+        _: &DrawerDueToday,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_drawer_due_today(cx);
+    }
+
+    fn on_drawer_due_clear(
+        &mut self,
+        _: &DrawerDueClear,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_drawer_due(cx);
+    }
+
+    fn on_drawer_prev_column(
+        &mut self,
+        _: &DrawerPrevColumn,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shift_drawer_column(-1, cx);
+    }
+
+    fn on_drawer_next_column(
+        &mut self,
+        _: &DrawerNextColumn,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shift_drawer_column(1, cx);
+    }
+
+    fn on_drawer_delete_card(
+        &mut self,
+        _: &DrawerDeleteCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_card_from_editor(window, cx);
     }
 
     // --- UI Rendering Helpers ---
@@ -1572,9 +2009,8 @@ impl BoardView {
                     .text_color(t.text_muted)
                     .cursor(CursorStyle::PointingHand)
                     .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_help = !this.show_help;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_help(window, cx);
                     }))
                     .child("? Keys"),
             )
@@ -2353,6 +2789,8 @@ impl BoardView {
                 .child(
                     div()
                         .id("card-drawer-panel")
+                        .key_context("BdCardDrawer")
+                        .track_focus(&ed.panel_focus)
                         .w(px(400.0))
                         .max_w_full()
                         .h_full()
@@ -2364,7 +2802,33 @@ impl BoardView {
                         .border_l_1()
                         .border_color(t.border)
                         .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_action(cx.listener(Self::on_drawer_next_field))
+                        .on_action(cx.listener(Self::on_drawer_prev_field))
+                        .on_action(cx.listener(Self::on_drawer_save))
+                        .on_action(cx.listener(Self::on_drawer_priority_none))
+                        .on_action(cx.listener(Self::on_drawer_priority_high))
+                        .on_action(cx.listener(Self::on_drawer_priority_med))
+                        .on_action(cx.listener(Self::on_drawer_priority_low))
+                        .on_action(cx.listener(Self::on_drawer_toggle_done))
+                        .on_action(cx.listener(Self::on_drawer_due_today))
+                        .on_action(cx.listener(Self::on_drawer_due_clear))
+                        .on_action(cx.listener(Self::on_drawer_prev_column))
+                        .on_action(cx.listener(Self::on_drawer_next_column))
+                        .on_action(cx.listener(Self::on_drawer_delete_card))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(ed) = &this.editor
+                                    && !ed
+                                        .field_focus_handles(cx)
+                                        .iter()
+                                        .any(|h| h.is_focused(window))
+                                {
+                                    window.focus(&ed.panel_focus, cx);
+                                }
+                            }),
+                        )
                         // Header (pinned)
                         .child(
                             div()
@@ -2476,6 +2940,7 @@ impl BoardView {
                                 .child(
                                     div()
                                         .id("btn-drawer-done-toggle")
+                                        .flex_shrink_0()
                                         .px(px(10.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
@@ -2494,12 +2959,13 @@ impl BoardView {
                                         })
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ed) = &mut this.editor {
-                                                ed.checked = !ed.checked;
-                                                cx.notify();
-                                            }
+                                            this.toggle_drawer_done(cx);
                                         }))
-                                        .child(if checked { "✓ Completed" } else { "○ Open" }),
+                                        .child(if checked {
+                                            "✓ Completed (Alt+D)"
+                                        } else {
+                                            "○ Open (Alt+D)"
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -2529,17 +2995,7 @@ impl BoardView {
                                                 })
                                                 .cursor(CursorStyle::PointingHand)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.mutate_board(None, cx, |doc, done_sync| {
-                                                        doc.move_card(card_id, ci, None, done_sync)
-                                                    });
-                                                    if let Some((_, _, updated)) =
-                                                        this.doc.find_card(card_id)
-                                                        && let Some(ed) = &mut this.editor
-                                                    {
-                                                        ed.checked = updated.checked;
-                                                    }
-                                                    this.selected_col = ci;
-                                                    cx.notify();
+                                                    this.move_drawer_card_to_column(ci, cx);
                                                 }))
                                                 .child(cname)
                                         })),
@@ -2553,9 +3009,21 @@ impl BoardView {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_muted)
-                                        .child("Title"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(t.text_muted)
+                                                .child("Title"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_muted)
+                                                .child("Tab: next field · Alt+←/→: column"),
+                                        ),
                                 )
                                 .child(ed.title_input.clone()),
                         )
@@ -2569,7 +3037,7 @@ impl BoardView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_muted)
-                                        .child("Priority"),
+                                        .child("Priority (Alt+0 / 1 / 2 / 3)"),
                                 )
                                 .child(div().flex().items_center().gap(px(6.0)).children(
                                     prio_options.into_iter().map(|(opt, label)| {
@@ -2592,10 +3060,7 @@ impl BoardView {
                                             .text_color(if active { fg } else { t.text_secondary })
                                             .cursor(CursorStyle::PointingHand)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ed) = &mut this.editor {
-                                                    ed.priority = opt;
-                                                    cx.notify();
-                                                }
+                                                this.set_drawer_priority(opt, cx);
                                             }))
                                             .child(label)
                                     }),
@@ -2630,16 +3095,18 @@ impl BoardView {
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(t.text_muted)
-                                                .child("Due Date (YYYY-MM-DD)"),
+                                                .child("Due (YYYY-MM-DD)"),
                                         )
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
+                                                .flex_shrink_0()
                                                 .child(
                                                     div()
                                                         .id("btn-due-today")
+                                                        .flex_shrink_0()
                                                         .px(px(6.0))
                                                         .py(px(1.0))
                                                         .rounded(px(4.0))
@@ -2650,21 +3117,14 @@ impl BoardView {
                                                         .text_color(t.text_secondary)
                                                         .cursor(CursorStyle::PointingHand)
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            let today = Local::now()
-                                                                .date_naive()
-                                                                .format("%Y-%m-%d")
-                                                                .to_string();
-                                                            if let Some(ed) = &this.editor {
-                                                                ed.due_input.update(cx, |i, cx| {
-                                                                    i.set_text(today, cx);
-                                                                });
-                                                            }
+                                                            this.set_drawer_due_today(cx);
                                                         }))
-                                                        .child("Today"),
+                                                        .child("Today (Alt+T)"),
                                                 )
                                                 .child(
                                                     div()
                                                         .id("btn-due-clear")
+                                                        .flex_shrink_0()
                                                         .px(px(6.0))
                                                         .py(px(1.0))
                                                         .rounded(px(4.0))
@@ -2675,13 +3135,9 @@ impl BoardView {
                                                         .text_color(t.text_muted)
                                                         .cursor(CursorStyle::PointingHand)
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(ed) = &this.editor {
-                                                                ed.due_input.update(cx, |i, cx| {
-                                                                    i.set_text("", cx);
-                                                                });
-                                                            }
+                                                            this.clear_drawer_due(cx);
                                                         }))
-                                                        .child("Clear"),
+                                                        .child("Clear (Alt+Shift+T)"),
                                                 ),
                                         ),
                                 )
@@ -2698,7 +3154,7 @@ impl BoardView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_muted)
-                                        .child("Detail Notes (Ctrl+Enter to save)"),
+                                        .child("Detail Notes (Tab: cycle · Ctrl+Enter: save)"),
                                 )
                                 .child(ed.notes_area.clone()),
                         )
@@ -2730,6 +3186,7 @@ impl BoardView {
                                 .child(
                                     div()
                                         .id("btn-drawer-delete")
+                                        .flex_shrink_0()
                                         .px(px(10.0))
                                         .py(px(6.0))
                                         .rounded(px(6.0))
@@ -2742,7 +3199,7 @@ impl BoardView {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.delete_card_from_editor(window, cx);
                                         }))
-                                        .child("Delete"),
+                                        .child("Delete (Ctrl+Del)"),
                                 )
                                 .child(
                                     div()
@@ -2769,7 +3226,8 @@ impl BoardView {
                                         .child(
                                             div()
                                                 .id("btn-drawer-save")
-                                                .px(px(14.0))
+                                                .flex_shrink_0()
+                                                .px(px(12.0))
                                                 .py(px(6.0))
                                                 .rounded(px(6.0))
                                                 .bg(t.accent)
@@ -2781,7 +3239,7 @@ impl BoardView {
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.save_card_editor(window, cx);
                                                 }))
-                                                .child("Save"),
+                                                .child("Save (Ctrl+Enter)"),
                                         ),
                                 ),
                         ),
@@ -2789,22 +3247,96 @@ impl BoardView {
         )
     }
 
+    fn render_help_group(
+        &self,
+        title: &'static str,
+        rows: &[(&'static str, &'static str)],
+    ) -> impl IntoElement + use<> {
+        let t = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(1.5))
+            .child(
+                div()
+                    .pb(px(1.0))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(t.text_muted)
+                    .child(title),
+            )
+            .children(rows.iter().copied().map(move |(keys, desc)| {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .py(px(2.5))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .text_size(px(11.0))
+                            .font_family("Consolas")
+                            .text_color(t.accent)
+                            .child(keys),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .child(desc),
+                    )
+            }))
+    }
+
     fn render_help_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.show_help {
             return None;
         }
         let t = self.theme;
-        let shortcuts = [
-            ("h / j / k / l  or  Arrows", "Navigate columns & cards"),
-            ("Shift + H / L  or  Shift + ← / →", "Move card to adjacent column"),
-            ("Shift + J / K  or  Shift + ↑ / ↓", "Reorder card within column"),
-            ("n", "New card in selected column"),
-            ("Enter  or  Double-click", "Open card detail drawer"),
-            ("Space", "Toggle card checkbox [ ] / [x]"),
-            ("d  or  Delete", "Delete selected card"),
-            ("Ctrl+F  or  /", "Focus search bar"),
-            ("Ctrl+Z  /  Ctrl+Y", "Undo / Redo"),
-            ("Esc", "Close drawer / clear filters"),
+        let board_nav = [
+            ("h j k l / Arrows", "Select column & card"),
+            ("Shift+H/L · Alt+←/→", "Move card across columns"),
+            ("Shift+J/K · Alt+↑/↓", "Reorder card in column"),
+        ];
+        let board_cards = [
+            ("n", "New card in column"),
+            ("Enter / e", "Edit selected card"),
+            ("Space", "Toggle Done [ ] / [x]"),
+            ("d / Delete", "Delete card (Ctrl+Z undo)"),
+            ("c / r", "Add / rename column"),
+            ("x", "Collapse / expand Done"),
+        ];
+        let inline_keys = [
+            ("Enter", "Confirm / return to board"),
+            ("Esc", "Cancel / clear & return to board"),
+        ];
+        let drawer_keys = [
+            ("Tab / Shift+Tab", "Cycle Title → Tags → Due → Notes"),
+            ("Ctrl+Enter", "Save & close"),
+            ("Esc", "Cancel & close"),
+            ("Alt+0 / 1 / 2 / 3", "Priority None / High / Med / Low"),
+            ("Alt+D", "Toggle Done / Open"),
+            ("Alt+T / Alt+Shift+T", "Due Today / Clear due"),
+            ("Alt+← / Alt+→", "Move card to prev / next column"),
+            ("Ctrl+Delete", "Delete card (undoable)"),
+        ];
+        let board_app = [
+            ("/  or  Ctrl+F", "Focus search bar"),
+            ("1 / 2 / 3 / 0", "Filter !high / !med / !low / All"),
+            ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
+            ("Ctrl+O / Ctrl+N", "Open / New .md board"),
+            ("Ctrl+E / Ctrl+T", "External editor / Theme"),
+            ("?  or  F1", "Toggle this help modal"),
         ];
 
         Some(
@@ -2817,6 +3349,7 @@ impl BoardView {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(px(14.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -2828,82 +3361,105 @@ impl BoardView {
                 .child(
                     div()
                         .id("help-overlay-card")
-                        .w(px(450.0))
+                        .w(px(710.0))
                         .max_w_full()
-                        .max_h(px(430.0))
+                        .max_h_full()
                         .p(px(14.0))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(10.0))
                         .bg(t.bar_bg)
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(t.border_subtle)
                         .rounded(px(10.0))
                         .shadow_lg()
-                        .overflow_y_scroll()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .pb(px(6.0))
+                                .border_b_1()
+                                .border_color(t.border)
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(t.text_primary)
-                                        .child("Keyboard Shortcuts"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child("Keyboard Shortcuts"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .child("100% keyboard-driven workflow"),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .id("btn-help-close")
                                         .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_muted)
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_secondary)
                                         .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.show_help = false;
                                             window.focus(&this.focus_handle, cx);
                                             cx.notify();
                                         }))
-                                        .child("Esc"),
+                                        .child("Esc / ? / F1"),
                                 ),
                         )
-                        .children(shortcuts.into_iter().map(|(keys, desc)| {
+                        .child(
                             div()
-                                .w_full()
+                                .id("help-overlay-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .pr(px(2.0))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .py(px(3.0))
-                                .border_b_1()
-                                .border_color(t.border)
+                                .items_start()
+                                .gap(px(18.0))
                                 .child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(t.card_bg)
-                                        .text_size(px(11.5))
-                                        .font_family("Consolas")
-                                        .text_color(t.accent)
-                                        .child(keys),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(9.0))
+                                        .child(self.render_help_group("BOARD NAVIGATION", &board_nav))
+                                        .child(self.render_help_group("CARDS & COLUMNS", &board_cards))
+                                        .child(self.render_help_group("INLINE INPUTS & SEARCH", &inline_keys)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .text_color(t.text_secondary)
-                                        .child(desc),
-                                )
-                        })),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(9.0))
+                                        .child(self.render_help_group("EDIT CARD DRAWER", &drawer_keys))
+                                        .child(self.render_help_group("FILTERS & APP", &board_app)),
+                                ),
+                        ),
                 ),
         )
     }
 
-    fn render_status_bar(&self) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let display_path = std::env::var_os("USERPROFILE")
             .and_then(|home| {
@@ -2960,6 +3516,21 @@ impl BoardView {
                                 .child(toast),
                         )
                     })
+                    .child(
+                        div()
+                            .id("btn-status-help")
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_color(t.text_muted)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_help(window, cx);
+                            }))
+                            .child("? Shortcuts (F1)"),
+                    )
                     .child(div().flex_shrink_0().text_color(watch_color).child(watch_text)),
             )
     }
@@ -2999,7 +3570,18 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_edit_card))
             .on_action(cx.listener(Self::on_toggle_card_done))
             .on_action(cx.listener(Self::on_delete_selected_card))
+            .on_action(cx.listener(Self::on_add_column))
+            .on_action(cx.listener(Self::on_rename_column))
+            .on_action(cx.listener(Self::on_toggle_done_collapse))
             .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_filter_priority_high))
+            .on_action(cx.listener(Self::on_filter_priority_med))
+            .on_action(cx.listener(Self::on_filter_priority_low))
+            .on_action(cx.listener(Self::on_filter_priority_clear))
+            .on_action(cx.listener(Self::on_open_file))
+            .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_open_external_editor))
+            .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -3022,8 +3604,116 @@ impl Render for BoardView {
                     .children(columns)
                     .child(self.render_add_column_slot(cx)),
             )
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
             .children(self.render_card_drawer(cx))
             .children(self.render_help_overlay(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Keystroke;
+
+    #[test]
+    fn step_column_index_clamps_and_rejects_noops() {
+        assert_eq!(step_column_index(0, 0, 1), None);
+        assert_eq!(step_column_index(0, 1, -1), None);
+        assert_eq!(step_column_index(0, 1, 1), None);
+        assert_eq!(step_column_index(0, 3, -1), None);
+        assert_eq!(step_column_index(0, 3, 1), Some(1));
+        assert_eq!(step_column_index(1, 3, 1), Some(2));
+        assert_eq!(step_column_index(2, 3, 1), None);
+        assert_eq!(step_column_index(2, 3, -1), Some(1));
+        // Out-of-range current clamps to last column before stepping.
+        assert_eq!(step_column_index(9, 3, -1), Some(1));
+    }
+
+    #[test]
+    fn step_visible_card_navigates_and_recovers_from_none_or_filtered() {
+        let vis = [10, 20, 30];
+        assert_eq!(step_visible_card(&[], Some(10), 1), None);
+        assert_eq!(step_visible_card(&vis, None, 1), Some(10));
+        assert_eq!(step_visible_card(&vis, Some(99), -1), Some(10));
+        assert_eq!(step_visible_card(&vis, Some(10), -1), Some(10));
+        assert_eq!(step_visible_card(&vis, Some(10), 1), Some(20));
+        assert_eq!(step_visible_card(&vis, Some(20), 1), Some(30));
+        assert_eq!(step_visible_card(&vis, Some(30), 1), Some(30));
+        assert_eq!(step_visible_card(&vis, Some(30), -1), Some(20));
+    }
+
+    #[test]
+    fn vertical_reorder_slot_works_with_and_without_hidden_filtered_cards() {
+        let md = "\
+## Todo
+- [ ] A !high
+- [ ] Hidden1 !low
+- [ ] B !high
+- [ ] Hidden2 !low
+- [ ] C !high
+";
+        let mut doc = parse_board(md);
+        let ids: Vec<u64> = doc.columns[0].cards().map(|c| c.id).collect();
+        let (a, h1, b, h2, c) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        let visible_high = [a, b, c];
+
+        // Boundary no-ops
+        assert_eq!(compute_vertical_reorder_slot(&doc, 0, &visible_high, a, -1), None);
+        assert_eq!(compute_vertical_reorder_slot(&doc, 0, &visible_high, c, 1), None);
+        assert_eq!(compute_vertical_reorder_slot(&doc, 0, &visible_high, b, 0), None);
+
+        // Move B up past Hidden1 and A -> lands at index 0 (before A)
+        let slot_up = compute_vertical_reorder_slot(&doc, 0, &visible_high, b, -1).unwrap();
+        assert_eq!(slot_up, 0);
+        assert!(doc.move_card(b, 0, Some(slot_up), true));
+        let order1: Vec<u64> = doc.columns[0].cards().map(|x| x.id).collect();
+        assert_eq!(order1, vec![b, a, h1, h2, c]);
+
+        // Now move A down past Hidden1, Hidden2, and C -> lands after C
+        let visible_high2 = [b, a, c];
+        let slot_down = compute_vertical_reorder_slot(&doc, 0, &visible_high2, a, 1).unwrap();
+        assert!(doc.move_card(a, 0, Some(slot_down), true));
+        let order2: Vec<u64> = doc.columns[0].cards().map(|x| x.id).collect();
+        assert_eq!(order2, vec![b, h1, h2, c, a]);
+    }
+
+    #[test]
+    fn drawer_focus_cycles_cleanly_forward_and_backward() {
+        assert_eq!(cycle_focus_index(None, 0, 1), None);
+        // Panel focus -> Title on Tab, Detail Notes on Shift+Tab
+        assert_eq!(cycle_focus_index(None, 4, 1), Some(0));
+        assert_eq!(cycle_focus_index(None, 4, -1), Some(3));
+        // Forward Tab wrap: Title(0) -> Tags(1) -> Due(2) -> Notes(3) -> Title(0)
+        assert_eq!(cycle_focus_index(Some(0), 4, 1), Some(1));
+        assert_eq!(cycle_focus_index(Some(1), 4, 1), Some(2));
+        assert_eq!(cycle_focus_index(Some(2), 4, 1), Some(3));
+        assert_eq!(cycle_focus_index(Some(3), 4, 1), Some(0));
+        // Reverse Shift+Tab wrap: Title(0) -> Notes(3) -> Due(2) -> Tags(1) -> Title(0)
+        assert_eq!(cycle_focus_index(Some(0), 4, -1), Some(3));
+        assert_eq!(cycle_focus_index(Some(3), 4, -1), Some(2));
+        assert_eq!(cycle_focus_index(Some(2), 4, -1), Some(1));
+        assert_eq!(cycle_focus_index(Some(1), 4, -1), Some(0));
+    }
+
+    #[test]
+    fn all_registered_keystroke_strings_parse_cleanly() {
+        let strokes = [
+            "h", "left", "l", "right", "k", "up", "j", "down",
+            "shift-h", "shift-left", "alt-left", "shift-l", "shift-right", "alt-right",
+            "shift-k", "shift-up", "alt-up", "shift-j", "shift-down", "alt-down",
+            "n", "enter", "e", "space", "delete", "d", "c", "r", "x",
+            "/", "1", "2", "3", "0", "?", "f1",
+            "ctrl-z", "ctrl-y", "ctrl-shift-z",
+            "ctrl-o", "ctrl-n", "ctrl-e", "ctrl-f", "ctrl-t", "escape",
+            "tab", "shift-tab", "ctrl-enter",
+            "alt-0", "alt-1", "alt-2", "alt-3",
+            "alt-d", "alt-t", "alt-shift-t", "ctrl-delete",
+        ];
+        for s in strokes {
+            assert!(
+                Keystroke::parse(s).is_ok(),
+                "GPUI failed to parse keystroke: {s}"
+            );
+        }
     }
 }
