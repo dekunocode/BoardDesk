@@ -2,7 +2,7 @@
 
 Ultra-lightweight personal local Markdown-backed Kanban board built with Rust + GPUI.
 
-A single `.md` file is the source of truth — YAML frontmatter, H1 titles, HTML comments, code fences, and unknown sections are preserved losslessly on save.
+Each project tab maps directly to a local `.md` file (`Todo` / `Doing` / `Done` equal-width 3-column layout). YAML frontmatter, H1 titles, HTML comments, code fences, and any extra `##` sections are preserved losslessly on disk when saving.
 
 ## Markdown Format
 
@@ -11,9 +11,13 @@ A single `.md` file is the source of truth — YAML frontmatter, H1 titles, HTML
 
 - [ ] Ship Phase 1 MVP #rust #gpui !high due:2026-12-31
   Indented lines (2+ spaces or tab) become card detail notes.
+
+## Doing
+
+## Done
 ```
 
-- `## Column Name` defines columns
+- `## Todo`, `## Doing`, `## Done` map to the 3 equal-width board columns (extra `##` sections are preserved untouched on save)
 - `- [ ]` / `- [x]` defines cards
 - Inline metadata: `#tag` (multiple), `!high` / `!med` / `!low`, `due:YYYY-MM-DD`
 - Indented lines (`  ` or `\t`) directly below a card are preserved as detail notes
@@ -28,14 +32,20 @@ A single `.md` file is the source of truth — YAML frontmatter, H1 titles, HTML
 - `Enter` / `e` or double-click: open card detail drawer
 - `Space`: toggle checkbox `[ ]` / `[x]`
 - `d` / `Delete`: delete selected card (undoable)
-- `c` / `r`: add column / rename current column
-- `x`: toggle Done column collapse
+- `x`: toggle Done column collapse (Todo & Doing expand to fill the width)
 - `/` or `Ctrl+F`: focus search bar (`Enter` returns to board keeping filter, `Esc` clears)
 - `1` / `2` / `3` / `0`: quick priority filter (`!high` / `!med` / `!low` / All)
 - `Ctrl+Z` / `Ctrl+Y`: Undo / Redo
-- `Ctrl+O` / `Ctrl+N` / `Ctrl+E` / `Ctrl+T`: Open `.md` / New `.md` / External editor / Toggle Dark-Light theme
+- `Ctrl+E` / `Ctrl+T`: External editor / Toggle Dark-Light theme
 - `?` or `F1`: open Keyboard Shortcuts help modal
 - `Esc`: close overlay or clear filters
+
+### Project Tabs
+- `Ctrl+N` or `+`: create a new project tab (`%USERPROFILE%\Documents\BoardDesk\<name>.md`)
+- `Ctrl+O`: open an existing `.md` file in a new tab (or focus it if already open)
+- `Ctrl+W` or `×` / middle-click: close tab without deleting the `.md` file
+- `Ctrl+Tab` / `Ctrl+Shift+Tab`: cycle to next / previous tab
+- `Ctrl+1` .. `Ctrl+9`: jump directly to tab 1..9
 
 ### Edit Card Drawer
 - `Tab` / `Shift+Tab`: cycle Title → Tags → Due Date → Detail Notes

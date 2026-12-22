@@ -5,9 +5,21 @@ pub mod serializer;
 use std::fs;
 use std::path::Path;
 
-pub use model::{BoardDoc, Card, Column, ColumnItem, Priority};
+pub use model::{
+    BoardDoc, Card, Column, ColumnItem, Priority, STANDARD_COLUMN_COUNT, STANDARD_COLUMN_NAMES,
+};
 pub use parser::{parse_board, parse_inline_metadata, parse_tags_field, validate_due_field};
 pub use serializer::{atomic_write_file, serialize_board};
+
+pub fn new_project_board_md(project_title: &str) -> String {
+    let safe_title = model::sanitize_single_line(project_title);
+    let heading = if safe_title.is_empty() {
+        "BoardDesk".to_string()
+    } else {
+        safe_title
+    };
+    format!("# {heading}\n\n## Todo\n\n## Doing\n\n## Done\n")
+}
 
 pub const SAMPLE_BOARD_MD: &str = "\
 ---
@@ -215,13 +227,46 @@ impl BoardDoc {
         true
     }
 
-    pub fn add_column(&mut self, name: &str) -> Option<usize> {
-        let trimmed = model::sanitize_single_line(name);
-        if trimmed.is_empty() {
-            return None;
+    /// Ensures the canonical column for `slot` (`0 = Todo`, `1 = Doing`, `2 = Done`) exists,
+    /// inserting it cleanly without disturbing any existing or extra `##` sections.
+    pub fn ensure_standard_column(&mut self, slot: usize) -> usize {
+        debug_assert!(slot < STANDARD_COLUMN_COUNT);
+        let slots = self.standard_column_slots();
+        if let Some(existing) = slots[slot] {
+            return existing;
         }
-        // Ensure a blank separator line at the end of the previous column for clean Markdown.
-        if let Some(prev) = self.columns.last_mut() {
+
+        let insert_idx = match slot {
+            0 => slots[1].or(slots[2]).unwrap_or(self.columns.len()),
+            1 => {
+                if let (Some(todo), Some(done)) = (slots[0], slots[2]) {
+                    if todo < done {
+                        done
+                    } else {
+                        todo + 1
+                    }
+                } else if let Some(done) = slots[2] {
+                    done
+                } else if let Some(todo) = slots[0] {
+                    todo + 1
+                } else {
+                    self.columns.len()
+                }
+            }
+            _ => {
+                if let Some(doing) = slots[1] {
+                    doing + 1
+                } else if let Some(todo) = slots[0] {
+                    todo + 1
+                } else {
+                    self.columns.len()
+                }
+            }
+        }
+        .min(self.columns.len());
+
+        if insert_idx > 0 {
+            let prev = &mut self.columns[insert_idx - 1];
             let needs_blank = match prev.items.last() {
                 Some(ColumnItem::RawLines(lines)) => {
                     lines.last().is_some_and(|l| !l.trim().is_empty())
@@ -231,36 +276,31 @@ impl BoardDoc {
             if needs_blank {
                 prev.items.push(ColumnItem::RawLines(vec![String::new()]));
             }
+        } else if self
+            .preamble
+            .last()
+            .is_some_and(|l| !l.trim().is_empty())
+        {
+            self.preamble.push(String::new());
         }
+
+        let name = STANDARD_COLUMN_NAMES[slot].to_string();
         let id = self.alloc_id();
-        self.columns.push(Column {
-            id,
-            raw_heading: format!("## {trimmed}"),
-            name: trimmed,
-            items: vec![ColumnItem::RawLines(vec![String::new()])],
-        });
-        Some(self.columns.len() - 1)
-    }
-
-    pub fn rename_column(&mut self, col_idx: usize, new_name: &str) -> bool {
-        let trimmed = model::sanitize_single_line(new_name);
-        let Some(col) = self.columns.get_mut(col_idx) else {
-            return false;
+        let items = if insert_idx < self.columns.len() || !self.epilogue.is_empty() {
+            vec![ColumnItem::RawLines(vec![String::new()])]
+        } else {
+            Vec::new()
         };
-        if trimmed.is_empty() || col.name == trimmed {
-            return false;
-        }
-        col.raw_heading = format!("## {trimmed}");
-        col.name = trimmed;
-        true
-    }
-
-    pub fn delete_column(&mut self, col_idx: usize) -> bool {
-        if col_idx >= self.columns.len() {
-            return false;
-        }
-        self.columns.remove(col_idx);
-        true
+        self.columns.insert(
+            insert_idx,
+            Column {
+                id,
+                raw_heading: format!("## {name}"),
+                name,
+                items,
+            },
+        );
+        insert_idx
     }
 }
 
@@ -467,25 +507,18 @@ author: deku
     }
 
     #[test]
-    fn undo_redo_and_column_operations() {
+    fn undo_redo_and_standard_three_column_lossless_preservation() {
         let mut doc = parse_board(SAMPLE_BOARD_MD);
         let mut history = History::default();
 
         let original_md = serialize_board(&doc);
         history.push(doc.clone());
-        let new_id = doc.add_card(0, "Write tests #qa !high due:2026-12-28", true).unwrap();
+        let new_id = doc
+            .add_card(0, "Write tests #qa !high due:2026-12-28", true)
+            .unwrap();
         assert!(doc.find_card(new_id).is_some());
         let after_add = serialize_board(&doc);
         assert_ne!(after_add, original_md);
-
-        history.push(doc.clone());
-        let col_idx = doc.add_column("Backlog").unwrap();
-        assert!(doc.rename_column(col_idx, "Icebox"));
-        assert_eq!(doc.columns[col_idx].name, "Icebox");
-
-        // Undo column add/rename
-        doc = history.undo(doc).unwrap();
-        assert_eq!(serialize_board(&doc), after_add);
 
         // Undo card add
         doc = history.undo(doc).unwrap();
@@ -496,6 +529,59 @@ author: deku
         // Redo card add
         doc = history.redo(doc).unwrap();
         assert_eq!(serialize_board(&doc), after_add);
+
+        // External file with extra/non-standard `##` sections and missing `## Doing`
+        let external = "\
+---
+project: Custom
+---
+
+## Todo
+
+- [ ] Keep me #core
+
+## Notes
+
+Freeform notes that must NEVER be dropped!
+- bullet item
+
+## Done
+
+- [x] Shipped #release
+
+## Archive
+
+- [x] Old card #archive
+";
+        let mut ext_doc = parse_board(external);
+        // Pure parse + serialize stays byte-for-byte lossless without injecting missing columns.
+        assert_eq!(serialize_board(&ext_doc), external);
+        assert_eq!(ext_doc.standard_column_slots(), [Some(0), None, Some(2)]);
+        // Standard counts/tags reflect only the 3 Kanban slots, not hidden `## Archive`.
+        assert_eq!(ext_doc.standard_total_cards(), 2);
+        assert_eq!(ext_doc.standard_done_cards(), 1);
+        assert_eq!(ext_doc.standard_tags(), vec!["core", "release"]);
+
+        // Adding a card into virtual `Doing` slot lazily creates `## Doing` while preserving `## Notes` & `## Archive`.
+        let doing_ci = ext_doc.ensure_standard_column(1);
+        let added = ext_doc.add_card(doing_ci, "In flight task #wip", true).unwrap();
+        assert!(ext_doc.find_card(added).is_some());
+        let saved = serialize_board(&ext_doc);
+        assert!(saved.contains("## Notes\n\nFreeform notes that must NEVER be dropped!\n- bullet item\n"));
+        assert!(saved.contains("## Archive\n\n- [x] Old card #archive\n"));
+        assert!(saved.contains("## Doing\n- [ ] In flight task #wip\n"));
+
+        // Re-parsing saved output keeps all 5 sections and maps Todo/Doing/Done cleanly.
+        let reparsed = parse_board(&saved);
+        assert_eq!(reparsed.columns.len(), 5);
+        assert_eq!(reparsed.standard_column_slots(), [Some(0), Some(2), Some(3)]);
+        assert_eq!(serialize_board(&reparsed), saved);
+
+        // Clean 3-column project template parses cleanly into 3 slots.
+        let tpl = new_project_board_md("WireBench");
+        let tpl_doc = parse_board(&tpl);
+        assert_eq!(tpl_doc.standard_column_slots(), [Some(0), Some(1), Some(2)]);
+        assert_eq!(tpl_doc.standard_total_cards(), 0);
     }
 
     #[test]

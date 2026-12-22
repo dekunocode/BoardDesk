@@ -252,6 +252,9 @@ pub enum ColumnItem {
     RawLines(Vec<String>),
 }
 
+pub const STANDARD_COLUMN_COUNT: usize = 3;
+pub const STANDARD_COLUMN_NAMES: [&str; STANDARD_COLUMN_COUNT] = ["Todo", "Doing", "Done"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub id: u64,
@@ -261,6 +264,19 @@ pub struct Column {
 }
 
 impl Column {
+    pub fn is_todo_column(&self) -> bool {
+        let lower = self.name.trim().to_lowercase();
+        matches!(lower.as_str(), "todo" | "to do" | "to-do" | "未着手")
+    }
+
+    pub fn is_doing_column(&self) -> bool {
+        let lower = self.name.trim().to_lowercase();
+        matches!(
+            lower.as_str(),
+            "doing" | "in progress" | "in-progress" | "wip" | "進行中" | "作業中"
+        )
+    }
+
     pub fn is_done_column(&self) -> bool {
         let lower = self.name.trim().to_lowercase();
         lower == "done"
@@ -361,22 +377,60 @@ impl BoardDoc {
         None
     }
 
-    pub fn total_cards(&self) -> usize {
-        self.columns.iter().map(Column::card_count).sum()
+    /// Maps the 3 fixed UI slots (0 = Todo, 1 = Doing, 2 = Done) to their backing column index in `self.columns`.
+    /// Any extra/non-standard `##` sections remain untouched in `self.columns` for lossless round-trip saves.
+    pub fn standard_column_slots(&self) -> [Option<usize>; STANDARD_COLUMN_COUNT] {
+        let mut slots = [None; STANDARD_COLUMN_COUNT];
+
+        let pick = |exact: &str, pred: fn(&Column) -> bool, used: &[Option<usize>]| -> Option<usize> {
+            self.columns
+                .iter()
+                .enumerate()
+                .find(|(i, c)| {
+                    !used.contains(&Some(*i)) && c.name.trim().eq_ignore_ascii_case(exact)
+                })
+                .or_else(|| {
+                    self.columns
+                        .iter()
+                        .enumerate()
+                        .find(|(i, c)| !used.contains(&Some(*i)) && pred(c))
+                })
+                .map(|(i, _)| i)
+        };
+
+        slots[0] = pick("todo", Column::is_todo_column, &slots);
+        slots[1] = pick("doing", Column::is_doing_column, &slots);
+        slots[2] = pick("done", Column::is_done_column, &slots);
+        slots
     }
 
-    pub fn done_cards(&self) -> usize {
-        self.columns
+    pub fn slot_for_column(&self, col_idx: usize) -> Option<usize> {
+        self.standard_column_slots()
             .iter()
-            .flat_map(Column::cards)
+            .position(|&idx| idx == Some(col_idx))
+    }
+
+    pub fn standard_total_cards(&self) -> usize {
+        self.standard_column_slots()
+            .into_iter()
+            .flatten()
+            .map(|ci| self.columns[ci].card_count())
+            .sum()
+    }
+
+    pub fn standard_done_cards(&self) -> usize {
+        self.standard_column_slots()
+            .into_iter()
+            .flatten()
+            .flat_map(|ci| self.columns[ci].cards())
             .filter(|c| c.checked)
             .count()
     }
 
-    pub fn all_tags(&self) -> Vec<String> {
+    pub fn standard_tags(&self) -> Vec<String> {
         let mut tags = Vec::new();
-        for col in &self.columns {
-            for card in col.cards() {
+        for ci in self.standard_column_slots().into_iter().flatten() {
+            for card in self.columns[ci].cards() {
                 for t in &card.tags {
                     if !tags.contains(t) {
                         tags.push(t.clone());

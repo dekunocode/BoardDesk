@@ -8,12 +8,16 @@ use gpui::{
     SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 
+use crate::markdown::model::{normalize_notes_for_compare, sanitize_single_line};
 use crate::markdown::{
-    BoardDoc, Card, History, Priority, SAMPLE_BOARD_MD, atomic_write_file, ensure_board_file,
-    parse_board, parse_tags_field, serialize_board, validate_due_field,
+    BoardDoc, Card, History, Priority, SAMPLE_BOARD_MD, STANDARD_COLUMN_COUNT,
+    STANDARD_COLUMN_NAMES, atomic_write_file, ensure_board_file, new_project_board_md, parse_board,
+    parse_tags_field, serialize_board, validate_due_field,
 };
 use crate::settings::{
-    AppSettings, StoredWindowBounds, default_board_path, is_valid_bounds_for_save, save_settings,
+    AppSettings, StoredWindowBounds, close_tab_at, compute_tab_labels, default_board_dir,
+    default_board_path, is_valid_bounds_for_save, normalize_path_key, project_file_path_in_dir,
+    resolve_startup_tabs, sanitize_project_name, save_settings, upsert_tab,
 };
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -36,8 +40,6 @@ actions!(
         EditCard,
         ToggleCardDone,
         DeleteSelectedCard,
-        AddColumn,
-        RenameColumn,
         ToggleDoneCollapse,
         FocusSearch,
         FilterPriorityHigh,
@@ -46,6 +48,18 @@ actions!(
         FilterPriorityClear,
         OpenFile,
         NewFile,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        SelectTab1,
+        SelectTab2,
+        SelectTab3,
+        SelectTab4,
+        SelectTab5,
+        SelectTab6,
+        SelectTab7,
+        SelectTab8,
+        SelectTab9,
         OpenExternalEditor,
         ToggleTheme,
         UndoAction,
@@ -102,8 +116,6 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("space", ToggleCardDone, nav_ctx),
         KeyBinding::new("delete", DeleteSelectedCard, nav_ctx),
         KeyBinding::new("d", DeleteSelectedCard, nav_ctx),
-        KeyBinding::new("c", AddColumn, nav_ctx),
-        KeyBinding::new("r", RenameColumn, nav_ctx),
         KeyBinding::new("x", ToggleDoneCollapse, nav_ctx),
         // Board filters & history
         KeyBinding::new("/", FocusSearch, nav_ctx),
@@ -120,6 +132,19 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenFile, board_no_drawer_ctx),
         KeyBinding::new("ctrl-n", NewFile, board_no_drawer_ctx),
         KeyBinding::new("ctrl-e", OpenExternalEditor, board_no_drawer_ctx),
+        // Multi-project tab navigation (safe dirty-drawer guard inside handlers)
+        KeyBinding::new("ctrl-w", CloseTab, board_ctx),
+        KeyBinding::new("ctrl-tab", NextTab, board_ctx),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, board_ctx),
+        KeyBinding::new("ctrl-1", SelectTab1, board_ctx),
+        KeyBinding::new("ctrl-2", SelectTab2, board_ctx),
+        KeyBinding::new("ctrl-3", SelectTab3, board_ctx),
+        KeyBinding::new("ctrl-4", SelectTab4, board_ctx),
+        KeyBinding::new("ctrl-5", SelectTab5, board_ctx),
+        KeyBinding::new("ctrl-6", SelectTab6, board_ctx),
+        KeyBinding::new("ctrl-7", SelectTab7, board_ctx),
+        KeyBinding::new("ctrl-8", SelectTab8, board_ctx),
+        KeyBinding::new("ctrl-9", SelectTab9, board_ctx),
         // Global board shortcuts
         KeyBinding::new("ctrl-f", FocusSearch, board_ctx),
         KeyBinding::new("ctrl-t", ToggleTheme, board_ctx),
@@ -203,6 +228,16 @@ pub(crate) fn cycle_focus_index(
     })
 }
 
+pub(crate) fn truncate_tab_label(label: &str, max_chars: usize) -> String {
+    let mut chars = label.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 #[derive(Clone)]
 struct DraggedCard {
     card_id: u64,
@@ -260,21 +295,43 @@ impl CardEditorState {
             || self.due_input.read(cx).has_marked_text()
             || self.notes_area.read(cx).has_marked_text()
     }
+
+    fn is_dirty(&self, doc: &BoardDoc, cx: &App) -> bool {
+        let Some((_, _, card)) = doc.find_card(self.card_id) else {
+            return true;
+        };
+        let title = sanitize_single_line(self.title_input.read(cx).text());
+        if card.title != title {
+            return true;
+        }
+        if card.tags != parse_tags_field(self.tags_input.read(cx).text()) {
+            return true;
+        }
+        if card.priority != self.priority || card.checked != self.checked {
+            return true;
+        }
+        match validate_due_field(self.due_input.read(cx).text()) {
+            Ok(due) => {
+                if card.due != due {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+        card.notes_text() != normalize_notes_for_compare(self.notes_area.read(cx).text())
+    }
+}
+
+struct NewProjectModalState {
+    input: Entity<TextInput>,
+    error_msg: Option<String>,
+    _sub: Subscription,
 }
 
 enum InlineInputMode {
     None,
     AddCard {
-        col_idx: usize,
-        input: Entity<TextInput>,
-        _sub: Subscription,
-    },
-    RenameColumn {
-        col_idx: usize,
-        input: Entity<TextInput>,
-        _sub: Subscription,
-    },
-    AddColumn {
+        slot: usize,
         input: Entity<TextInput>,
         _sub: Subscription,
     },
@@ -286,12 +343,14 @@ pub struct BoardView {
     settings: AppSettings,
     theme: Theme,
 
+    open_tabs: Vec<PathBuf>,
+    active_tab_index: usize,
     board_path: PathBuf,
     doc: BoardDoc,
     last_disk_content: String,
     history: History,
 
-    // Selection (column index, optional card index among visible/all cards in that column)
+    // Selection (standard slot 0..3 and optional selected card ID)
     selected_col: usize,
     selected_card_id: Option<u64>,
 
@@ -303,6 +362,7 @@ pub struct BoardView {
 
     // Editing / Overlays
     editor: Option<CardEditorState>,
+    new_project_modal: Option<NewProjectModalState>,
     inline_mode: InlineInputMode,
     show_help: bool,
     is_dialog_open: bool,
@@ -330,14 +390,10 @@ impl BoardView {
         let main_hwnd = extract_hwnd(window);
         let focus_handle = cx.focus_handle();
 
-        // Resolve initial board file path; first launch creates ~/Documents/BoardDesk/board.md.
-        let initial_path = settings
-            .board_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .unwrap_or_else(default_board_path);
+        // Resolve startup tabs (backward-compatible with `board_path` / `last_file`, skipping missing files).
+        let fallback_path = default_board_path();
+        let (open_tabs, active_tab_index) = resolve_startup_tabs(&settings, &fallback_path);
+        let initial_path = open_tabs[active_tab_index].clone();
 
         let (raw_md, init_toast) = match ensure_board_file(&initial_path) {
             Ok(text) => (text, None),
@@ -346,11 +402,19 @@ impl BoardView {
                 Some(format!("Load warning: {err}")),
             ),
         };
+        settings.open_tabs = open_tabs
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        settings.active_tab_index = active_tab_index;
         settings.board_path = Some(initial_path.to_string_lossy().to_string());
         save_settings(&settings);
 
         let doc = parse_board(&raw_md);
-        let initial_card_id = doc.columns.first().and_then(|c| c.card_at(0)).map(|c| c.id);
+        let initial_card_id = doc
+            .standard_column_slots()[0]
+            .and_then(|ci| doc.columns[ci].card_at(0))
+            .map(|c| c.id);
 
         let search_input = cx.new(|cx| {
             TextInput::new(
@@ -388,6 +452,8 @@ impl BoardView {
             main_hwnd,
             settings,
             theme,
+            open_tabs,
+            active_tab_index,
             board_path: initial_path,
             doc,
             last_disk_content: raw_md,
@@ -399,6 +465,7 @@ impl BoardView {
             active_tag_filter: None,
             active_priority_filter: None,
             editor: None,
+            new_project_modal: None,
             inline_mode: InlineInputMode::None,
             show_help: false,
             is_dialog_open: false,
@@ -419,12 +486,25 @@ impl BoardView {
         if is_valid_bounds_for_save(&bounds) {
             self.settings.window_bounds = Some(bounds);
         }
+        self.sync_settings_tabs();
+    }
+
+    fn sync_settings_tabs(&mut self) {
+        self.settings.open_tabs = self
+            .open_tabs
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        self.settings.active_tab_index = self.active_tab_index;
         self.settings.board_path = Some(self.board_path.to_string_lossy().to_string());
         save_settings(&self.settings);
     }
 
     fn is_modal_blocking(&self) -> bool {
-        self.is_dialog_open || self.editor.is_some() || self.show_help
+        self.is_dialog_open
+            || self.editor.is_some()
+            || self.show_help
+            || self.new_project_modal.is_some()
     }
 
     fn has_unsaved_edit(&self, cx: &App) -> bool {
@@ -433,9 +513,7 @@ impl BoardView {
         }
         match &self.inline_mode {
             InlineInputMode::None => false,
-            InlineInputMode::AddCard { input, .. }
-            | InlineInputMode::RenameColumn { input, .. }
-            | InlineInputMode::AddColumn { input, .. } => !input.read(cx).text().trim().is_empty(),
+            InlineInputMode::AddCard { input, .. } => !input.read(cx).text().trim().is_empty(),
         }
     }
 
@@ -561,7 +639,7 @@ impl BoardView {
         }
     }
 
-    fn save_board_to_disk(&mut self, toast: Option<&str>, cx: &mut Context<Self>) {
+    fn save_board_to_disk(&mut self, toast: Option<&str>, cx: &mut Context<Self>) -> bool {
         let serialized = serialize_board(&self.doc);
         // Record before write so watcher events from our atomic rename are always suppressed;
         // restore on failure so disk state tracking never diverges.
@@ -573,10 +651,12 @@ impl BoardView {
                 } else {
                     cx.notify();
                 }
+                true
             }
             Err(err) => {
                 self.last_disk_content = prev_disk_content;
                 self.show_toast(format!("Save failed: {err}"), cx);
+                false
             }
         }
     }
@@ -586,36 +666,20 @@ impl BoardView {
         toast: Option<&str>,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut BoardDoc, bool) -> bool,
-    ) {
+    ) -> bool {
         let before = self.doc.clone();
         let done_sync = self.settings.done_auto_check;
         if f(&mut self.doc, done_sync) {
             self.history.push(before);
             self.clamp_selection(cx);
-            self.save_board_to_disk(toast, cx);
+            self.save_board_to_disk(toast, cx)
+        } else {
+            true
         }
     }
 
-    fn open_board_path(&mut self, path: PathBuf, create_if_missing: bool, cx: &mut Context<Self>) {
-        let content = if create_if_missing {
-            match atomic_write_file(&path, SAMPLE_BOARD_MD) {
-                Ok(()) => SAMPLE_BOARD_MD.to_string(),
-                Err(err) => {
-                    self.show_toast(format!("Create failed: {err}"), cx);
-                    return;
-                }
-            }
-        } else {
-            match fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(err) => {
-                    self.show_toast(format!("Open failed: {err}"), cx);
-                    return;
-                }
-            }
-        };
-
-        self.board_path = path.clone();
+    fn load_active_tab_content(&mut self, path: PathBuf, content: String, cx: &mut Context<Self>) {
+        self.board_path = path;
         self.doc = parse_board(&content);
         self.last_disk_content = content;
         self.history.clear();
@@ -629,19 +693,196 @@ impl BoardView {
         self.selected_col = 0;
         self.selected_card_id = None;
         self.clamp_selection(cx);
-
-        self.settings.board_path = Some(path.to_string_lossy().to_string());
-        save_settings(&self.settings);
         self.start_watcher(cx);
+    }
+
+    /// Saves or cleanly closes any open Edit Card drawer / inline add input before leaving the active tab.
+    /// Returns `false` if leaving must be aborted (invalid edits or unresolved disk conflict).
+    fn prepare_leave_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ed) = &self.editor {
+            if ed.has_marked_text(cx) {
+                return false;
+            }
+            let dirty = ed.is_dirty(&self.doc, cx);
+            if dirty {
+                if self.external_conflict.is_some() {
+                    self.show_toast("Resolve disk conflict before switching tabs", cx);
+                    return false;
+                }
+                if !self.try_save_card_editor(window, cx, false) {
+                    return false;
+                }
+            } else {
+                self.editor = None;
+            }
+        }
+
+        if let InlineInputMode::AddCard { input, .. } = &self.inline_mode {
+            if !input.read(cx).text().trim().is_empty() {
+                if self.external_conflict.is_some() {
+                    self.show_toast("Resolve disk conflict before switching tabs", cx);
+                    return false;
+                }
+                self.commit_inline_input(window, cx);
+            } else {
+                self.inline_mode = InlineInputMode::None;
+            }
+        }
+        true
+    }
+
+    fn switch_to_tab(&mut self, target_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if target_idx >= self.open_tabs.len()
+            || target_idx == self.active_tab_index
+            || self.is_dialog_open
+            || self.show_help
+            || self.new_project_modal.is_some()
+        {
+            return;
+        }
+        if !self.prepare_leave_active_tab(window, cx) {
+            return;
+        }
+        let target_path = self.open_tabs[target_idx].clone();
+        match fs::read_to_string(&target_path) {
+            Ok(content) => {
+                self.active_tab_index = target_idx;
+                self.load_active_tab_content(target_path, content, cx);
+                self.sync_settings_tabs();
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                if !target_path.exists()
+                    && let Some((new_active, _)) =
+                        close_tab_at(&mut self.open_tabs, self.active_tab_index, target_idx)
+                {
+                    self.active_tab_index = new_active;
+                    self.sync_settings_tabs();
+                    let name = target_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("tab");
+                    self.show_toast(format!("Removed missing file: {name}"), cx);
+                } else {
+                    self.show_toast(format!("Open failed: {err}"), cx);
+                }
+            }
+        }
+    }
+
+    fn open_tab_from_path(
+        &mut self,
+        path: PathBuf,
+        toast_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_path_key(&path);
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("board.md");
-        self.show_toast(format!("Opened {fname}"), cx);
+            .unwrap_or("board.md")
+            .to_string();
+
+        if let Some(existing) = self
+            .open_tabs
+            .iter()
+            .position(|p| normalize_path_key(p) == key)
+        {
+            if existing == self.active_tab_index {
+                self.show_toast(
+                    toast_override.unwrap_or_else(|| format!("Already open: {fname}")),
+                    cx,
+                );
+                return;
+            }
+            let target_path = self.open_tabs[existing].clone();
+            match fs::read_to_string(&target_path) {
+                Ok(content) => {
+                    self.active_tab_index = existing;
+                    self.load_active_tab_content(target_path, content, cx);
+                    self.sync_settings_tabs();
+                    self.show_toast(
+                        toast_override.unwrap_or_else(|| format!("Switched to {fname}")),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.show_toast(format!("Open failed: {err}"), cx);
+                }
+            }
+            return;
+        }
+
+        let content = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.show_toast(format!("Open failed: {err}"), cx);
+                return;
+            }
+        };
+
+        let idx = upsert_tab(&mut self.open_tabs, path.clone());
+        self.active_tab_index = idx;
+        self.load_active_tab_content(path, content, cx);
+        self.sync_settings_tabs();
+        self.show_toast(toast_override.unwrap_or_else(|| format!("Opened {fname}")), cx);
     }
 
-    fn trigger_open_file_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open {
+    fn close_tab(&mut self, close_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_tabs.len() <= 1
+            || close_idx >= self.open_tabs.len()
+            || self.is_dialog_open
+            || self.show_help
+            || self.new_project_modal.is_some()
+        {
+            return;
+        }
+        if close_idx == self.active_tab_index && !self.prepare_leave_active_tab(window, cx) {
+            return;
+        }
+        let Some((new_active, active_changed)) =
+            close_tab_at(&mut self.open_tabs, self.active_tab_index, close_idx)
+        else {
+            return;
+        };
+        self.active_tab_index = new_active;
+        if active_changed {
+            // Find the target (or nearest readable) tab so a deleted sibling file never leaves stale state.
+            let target_path = self.open_tabs[new_active].clone();
+            match fs::read_to_string(&target_path) {
+                Ok(content) => {
+                    self.load_active_tab_content(target_path, content, cx);
+                }
+                Err(err) => {
+                    self.load_active_tab_content(target_path, String::new(), cx);
+                    self.show_toast(format!("Read warning: {err}"), cx);
+                }
+            }
+        }
+        self.sync_settings_tabs();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_tabs.len() <= 1 {
+            return;
+        }
+        let len = self.open_tabs.len() as isize;
+        let next = ((self.active_tab_index as isize + delta).rem_euclid(len)) as usize;
+        self.switch_to_tab(next, window, cx);
+    }
+
+    fn select_tab_number(&mut self, one_based: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = one_based.saturating_sub(1);
+        if idx < self.open_tabs.len() {
+            self.switch_to_tab(idx, window, cx);
+        }
+    }
+
+    fn trigger_open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() || !self.prepare_leave_active_tab(window, cx) {
             return;
         }
         self.is_dialog_open = true;
@@ -662,7 +903,7 @@ impl BoardView {
             let _ = this.update(cx, |view, cx| {
                 view.is_dialog_open = false;
                 if let Some(path) = picked {
-                    view.open_board_path(path, false, cx);
+                    view.open_tab_from_path(path, None, cx);
                 }
                 cx.notify();
             });
@@ -670,38 +911,88 @@ impl BoardView {
         .detach();
     }
 
-    fn trigger_new_file_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open {
+    fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() || !self.prepare_leave_active_tab(window, cx) {
             return;
         }
-        self.is_dialog_open = true;
-        cx.notify();
-
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title("Create New Markdown Board")
-            .set_file_name("board.md")
-            .add_filter("Markdown", &["md"]);
-        if let Some(dir) = self.board_path.parent() {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(hwnd) = self.main_hwnd.as_ref() {
-            dialog = dialog.set_parent(hwnd);
-        }
-
-        cx.spawn(async move |this, cx| {
-            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
-            let _ = this.update(cx, |view, cx| {
-                view.is_dialog_open = false;
-                if let Some(mut path) = picked {
-                    if path.extension().is_none() {
-                        path.set_extension("md");
+        let theme = self.theme;
+        let input = cx.new(|cx| {
+            TextInput::new(
+                "bd-new-project",
+                "Project name (e.g. WireBench)",
+                "",
+                32.0,
+                theme,
+                cx,
+            )
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Submit => this.submit_new_project_modal(window, cx),
+                TextInputEvent::Escape => this.close_new_project_modal(window, cx),
+                TextInputEvent::Changed => {
+                    if let Some(m) = &mut this.new_project_modal {
+                        m.error_msg = None;
                     }
-                    view.open_board_path(path, true, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.new_project_modal = Some(NewProjectModalState {
+            input,
+            error_msg: None,
+            _sub: sub,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_project_modal = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn submit_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(raw) = self
+            .new_project_modal
+            .as_ref()
+            .map(|m| m.input.read(cx).text().to_string())
+        else {
+            return;
+        };
+
+        let (path, safe_stem) = match project_file_path_in_dir(&default_board_dir(), &raw) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                if let Some(m) = &mut self.new_project_modal {
+                    m.error_msg = Some(msg);
                 }
                 cx.notify();
-            });
-        })
-        .detach();
+                return;
+            }
+        };
+
+        let toast = if path.exists() {
+            format!("Opened existing {safe_stem}.md")
+        } else {
+            let template = new_project_board_md(&safe_stem);
+            if let Err(err) = atomic_write_file(&path, &template) {
+                if let Some(m) = &mut self.new_project_modal {
+                    m.error_msg = Some(err);
+                }
+                cx.notify();
+                return;
+            }
+            format!("Created {safe_stem}.md")
+        };
+
+        self.new_project_modal = None;
+        self.open_tab_from_path(path, Some(toast), cx);
+        window.focus(&self.focus_handle, cx);
     }
 
     fn open_in_external_editor(&mut self, cx: &mut Context<Self>) {
@@ -725,11 +1016,12 @@ impl BoardView {
             ed.due_input.update(cx, |i, cx| i.set_theme(theme, cx));
             ed.notes_area.update(cx, |a, cx| a.set_theme(theme, cx));
         }
+        if let Some(modal) = &self.new_project_modal {
+            modal.input.update(cx, |i, cx| i.set_theme(theme, cx));
+        }
         match &self.inline_mode {
             InlineInputMode::None => {}
-            InlineInputMode::AddCard { input, .. }
-            | InlineInputMode::RenameColumn { input, .. }
-            | InlineInputMode::AddColumn { input, .. } => {
+            InlineInputMode::AddCard { input, .. } => {
                 input.update(cx, |i, cx| i.set_theme(theme, cx));
             }
         }
@@ -774,13 +1066,12 @@ impl BoardView {
         self.save_board_to_disk(Some("Redone"), cx);
     }
 
-    fn is_col_collapsed(&self, col_idx: usize) -> bool {
-        self.settings.done_collapsed
-            && self
-                .doc
-                .columns
-                .get(col_idx)
-                .is_some_and(|c| c.is_done_column())
+    fn is_col_collapsed(&self, slot: usize) -> bool {
+        slot == 2 && self.settings.done_collapsed
+    }
+
+    fn col_idx_for_slot(&self, slot: usize) -> Option<usize> {
+        self.doc.standard_column_slots().get(slot).copied().flatten()
     }
 
     fn card_matches_filters(&self, card: &Card, search_lower: &str) -> bool {
@@ -797,36 +1088,31 @@ impl BoardView {
         card.matches_search(search_lower)
     }
 
-    fn visible_card_ids_in_col(&self, col_idx: usize, cx: &App) -> Vec<u64> {
-        if self.is_col_collapsed(col_idx) {
+    fn visible_card_ids_in_col(&self, slot: usize, cx: &App) -> Vec<u64> {
+        if self.is_col_collapsed(slot) {
             return Vec::new();
         }
-        let Some(col) = self.doc.columns.get(col_idx) else {
+        let Some(ci) = self.col_idx_for_slot(slot) else {
             return Vec::new();
         };
         let query_lower = self.search_input.read(cx).text().trim().to_lowercase();
-        col.cards()
+        self.doc.columns[ci]
+            .cards()
             .filter(|c| self.card_matches_filters(c, &query_lower))
             .map(|c| c.id)
             .collect()
     }
 
     fn clamp_selection(&mut self, cx: &App) {
-        if self.doc.columns.is_empty() {
-            self.selected_col = 0;
-            self.selected_card_id = None;
-            return;
-        }
-        if self.selected_col >= self.doc.columns.len() {
-            self.selected_col = self.doc.columns.len() - 1;
-        }
+        self.selected_col = self.selected_col.min(STANDARD_COLUMN_COUNT - 1);
         let query_lower = self.search_input.read(cx).text().trim().to_lowercase();
         if let Some(card_id) = self.selected_card_id
             && let Some((ci, _, card)) = self.doc.find_card(card_id)
-            && !self.is_col_collapsed(ci)
+            && let Some(slot) = self.doc.slot_for_column(ci)
+            && !self.is_col_collapsed(slot)
             && self.card_matches_filters(card, &query_lower)
         {
-            self.selected_col = ci;
+            self.selected_col = slot;
             return;
         }
         self.selected_card_id = self
@@ -837,15 +1123,15 @@ impl BoardView {
 
     // --- Inline input modes ---
 
-    fn start_add_card(&mut self, col_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if col_idx >= self.doc.columns.len() || self.is_modal_blocking() {
+    fn start_add_card(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if slot >= STANDARD_COLUMN_COUNT || self.is_modal_blocking() {
             return;
         }
-        if self.is_col_collapsed(col_idx) {
+        if self.is_col_collapsed(slot) {
             self.settings.done_collapsed = false;
             save_settings(&self.settings);
         }
-        self.selected_col = col_idx;
+        self.selected_col = slot;
         let theme = self.theme;
         let input = cx.new(|cx| {
             TextInput::new(
@@ -868,70 +1154,10 @@ impl BoardView {
             },
         );
         self.inline_mode = InlineInputMode::AddCard {
-            col_idx,
+            slot,
             input,
             _sub: sub,
         };
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn start_rename_column(&mut self, col_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(col) = self.doc.columns.get(col_idx) else {
-            return;
-        };
-        if self.is_modal_blocking() {
-            return;
-        }
-        let current_name = col.name.clone();
-        if self.is_col_collapsed(col_idx) {
-            self.settings.done_collapsed = false;
-            save_settings(&self.settings);
-        }
-        let theme = self.theme;
-        let input = cx.new(|cx| {
-            let mut ti = TextInput::new("bd-rename-col", "Column name", current_name, 26.0, theme, cx);
-            ti.select_all_text(cx);
-            ti
-        });
-        let focus = input.read(cx).focus_handle(cx);
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit => this.commit_inline_input(window, cx),
-                TextInputEvent::Escape => this.cancel_inline_input(window, cx),
-                TextInputEvent::Changed => {}
-            },
-        );
-        self.inline_mode = InlineInputMode::RenameColumn {
-            col_idx,
-            input,
-            _sub: sub,
-        };
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn start_add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_modal_blocking() {
-            return;
-        }
-        let theme = self.theme;
-        let input = cx.new(|cx| {
-            TextInput::new("bd-add-col", "New column name...", "", 30.0, theme, cx)
-        });
-        let focus = input.read(cx).focus_handle(cx);
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit => this.commit_inline_input(window, cx),
-                TextInputEvent::Escape => this.cancel_inline_input(window, cx),
-                TextInputEvent::Changed => {}
-            },
-        );
-        self.inline_mode = InlineInputMode::AddColumn { input, _sub: sub };
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -940,39 +1166,18 @@ impl BoardView {
         let mode = std::mem::replace(&mut self.inline_mode, InlineInputMode::None);
         match mode {
             InlineInputMode::None => {}
-            InlineInputMode::AddCard { col_idx, input, .. } => {
+            InlineInputMode::AddCard { slot, input, .. } => {
                 let text = input.read(cx).text().trim().to_string();
                 if !text.is_empty() {
                     let mut created_id = None;
                     self.mutate_board(Some("Card added"), cx, |doc, done_sync| {
+                        let col_idx = doc.ensure_standard_column(slot);
                         created_id = doc.add_card(col_idx, &text, done_sync);
                         created_id.is_some()
                     });
                     if let Some(id) = created_id {
-                        self.selected_col = col_idx;
+                        self.selected_col = slot;
                         self.selected_card_id = Some(id);
-                    }
-                }
-            }
-            InlineInputMode::RenameColumn { col_idx, input, .. } => {
-                let name = input.read(cx).text().trim().to_string();
-                if !name.is_empty() {
-                    self.mutate_board(Some("Column renamed"), cx, |doc, _| {
-                        doc.rename_column(col_idx, &name)
-                    });
-                }
-            }
-            InlineInputMode::AddColumn { input, .. } => {
-                let name = input.read(cx).text().trim().to_string();
-                if !name.is_empty() {
-                    let mut new_col = None;
-                    self.mutate_board(Some("Column added"), cx, |doc, _| {
-                        new_col = doc.add_column(&name);
-                        new_col.is_some()
-                    });
-                    if let Some(ci) = new_col {
-                        self.selected_col = ci;
-                        self.selected_card_id = None;
                     }
                 }
             }
@@ -990,13 +1195,15 @@ impl BoardView {
     // --- Card Detail Drawer ---
 
     fn open_card_editor(&mut self, card_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dialog_open {
+        if self.is_dialog_open || self.new_project_modal.is_some() {
             return;
         }
         let Some((col_idx, _, card)) = self.doc.find_card(card_id) else {
             return;
         };
-        self.selected_col = col_idx;
+        if let Some(slot) = self.doc.slot_for_column(col_idx) {
+            self.selected_col = slot;
+        }
         self.selected_card_id = Some(card_id);
         self.inline_mode = InlineInputMode::None;
         self.show_help = false;
@@ -1138,15 +1345,21 @@ impl BoardView {
         };
         let notes = ed.notes_area.read(cx).text().to_string();
 
-        self.editor = None;
         let mut changed = false;
-        self.mutate_board(Some("Card saved"), cx, |doc, _| {
+        let saved = self.mutate_board(Some("Card saved"), cx, |doc, _| {
             changed = doc.update_card(card_id, title, tags, priority, due, &notes, checked);
             changed
         });
-        if force_disk_write && !changed {
-            self.save_board_to_disk(Some("Overwrote disk file with your edits"), cx);
+        if !saved {
+            return false;
         }
+        if force_disk_write
+            && !changed
+            && !self.save_board_to_disk(Some("Overwrote disk file with your edits"), cx)
+        {
+            return false;
+        }
+        self.editor = None;
         window.focus(&self.focus_handle, cx);
         true
     }
@@ -1214,17 +1427,22 @@ impl BoardView {
         }
     }
 
-    fn move_drawer_card_to_column(&mut self, dst_col: usize, cx: &mut Context<Self>) {
+    fn move_drawer_card_to_slot(&mut self, dst_slot: usize, cx: &mut Context<Self>) {
+        if dst_slot >= STANDARD_COLUMN_COUNT {
+            return;
+        }
         let Some(card_id) = self.editor.as_ref().map(|ed| ed.card_id) else {
             return;
         };
-        let Some(col_name) = self.doc.columns.get(dst_col).map(|c| c.name.clone()) else {
-            return;
-        };
+        let col_name = self
+            .col_idx_for_slot(dst_slot)
+            .map(|ci| self.doc.columns[ci].name.clone())
+            .unwrap_or_else(|| STANDARD_COLUMN_NAMES[dst_slot].to_string());
         let prev_checked = self.doc.find_card(card_id).map(|(_, _, c)| c.checked);
         let mut moved = false;
         self.mutate_board(None, cx, |doc, done_sync| {
-            moved = doc.move_card(card_id, dst_col, None, done_sync);
+            let dst_ci = doc.ensure_standard_column(dst_slot);
+            moved = doc.move_card(card_id, dst_ci, None, done_sync);
             moved
         });
         if moved {
@@ -1234,7 +1452,7 @@ impl BoardView {
             {
                 ed.checked = updated.checked;
             }
-            self.selected_col = dst_col;
+            self.selected_col = dst_slot;
             self.show_toast(format!("Moved to {col_name}"), cx);
         }
     }
@@ -1243,11 +1461,14 @@ impl BoardView {
         let Some(card_id) = self.editor.as_ref().map(|ed| ed.card_id) else {
             return;
         };
-        let Some((cur_col, _, _)) = self.doc.find_card(card_id) else {
+        let Some((cur_ci, _, _)) = self.doc.find_card(card_id) else {
             return;
         };
-        if let Some(dst_col) = step_column_index(cur_col, self.doc.columns.len(), delta) {
-            self.move_drawer_card_to_column(dst_col, cx);
+        let Some(cur_slot) = self.doc.slot_for_column(cur_ci) else {
+            return;
+        };
+        if let Some(dst_slot) = step_column_index(cur_slot, STANDARD_COLUMN_COUNT, delta) {
+            self.move_drawer_card_to_slot(dst_slot, cx);
         }
     }
 
@@ -1264,7 +1485,7 @@ impl BoardView {
     }
 
     fn toggle_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.is_dialog_open {
+        if self.editor.is_some() || self.is_dialog_open || self.new_project_modal.is_some() {
             return;
         }
         self.show_help = !self.show_help;
@@ -1281,7 +1502,7 @@ impl BoardView {
         if self.is_modal_blocking() {
             return;
         }
-        if let Some(next) = step_column_index(self.selected_col, self.doc.columns.len(), delta) {
+        if let Some(next) = step_column_index(self.selected_col, STANDARD_COLUMN_COUNT, delta) {
             self.selected_col = next;
             let visible = self.visible_card_ids_in_col(next, cx);
             self.selected_card_id = visible.first().copied();
@@ -1290,7 +1511,7 @@ impl BoardView {
     }
 
     fn nav_vertical(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.doc.columns.is_empty() || self.is_modal_blocking() {
+        if self.is_modal_blocking() {
             return;
         }
         let visible = self.visible_card_ids_in_col(self.selected_col, cx);
@@ -1311,13 +1532,17 @@ impl BoardView {
         let Some((col_idx, _, _)) = self.doc.find_card(card_id) else {
             return;
         };
-        let Some(dst) = step_column_index(col_idx, self.doc.columns.len(), delta) else {
+        let Some(cur_slot) = self.doc.slot_for_column(col_idx) else {
+            return;
+        };
+        let Some(dst_slot) = step_column_index(cur_slot, STANDARD_COLUMN_COUNT, delta) else {
             return;
         };
         self.mutate_board(None, cx, |doc, done_sync| {
-            doc.move_card(card_id, dst, None, done_sync)
+            let dst_ci = doc.ensure_standard_column(dst_slot);
+            doc.move_card(card_id, dst_ci, None, done_sync)
         });
-        self.selected_col = dst;
+        self.selected_col = dst_slot;
         self.selected_card_id = Some(card_id);
         self.clamp_selection(cx);
         cx.notify();
@@ -1333,7 +1558,10 @@ impl BoardView {
         let Some((col_idx, _, _)) = self.doc.find_card(card_id) else {
             return;
         };
-        let visible_ids = self.visible_card_ids_in_col(col_idx, cx);
+        let Some(slot) = self.doc.slot_for_column(col_idx) else {
+            return;
+        };
+        let visible_ids = self.visible_card_ids_in_col(slot, cx);
         let Some(dst_idx) =
             compute_vertical_reorder_slot(&self.doc, col_idx, &visible_ids, card_id, delta)
         else {
@@ -1416,14 +1644,6 @@ impl BoardView {
         }
     }
 
-    fn on_add_column(&mut self, _: &AddColumn, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_add_column(window, cx);
-    }
-
-    fn on_rename_column(&mut self, _: &RenameColumn, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_rename_column(self.selected_col, window, cx);
-    }
-
     fn on_toggle_done_collapse(
         &mut self,
         _: &ToggleDoneCollapse,
@@ -1482,16 +1702,61 @@ impl BoardView {
         self.toggle_priority_filter(None, cx);
     }
 
-    fn on_open_file(&mut self, _: &OpenFile, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_modal_blocking() {
-            self.trigger_open_file_dialog(cx);
-        }
+    fn on_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_open_file_dialog(window, cx);
     }
 
-    fn on_new_file(&mut self, _: &NewFile, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_modal_blocking() {
-            self.trigger_new_file_dialog(cx);
-        }
+    fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_project_modal(window, cx);
+    }
+
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_tab_index;
+        self.close_tab(active, window, cx);
+    }
+
+    fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_tab(1, window, cx);
+    }
+
+    fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_tab(-1, window, cx);
+    }
+
+    fn on_select_tab_1(&mut self, _: &SelectTab1, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(1, window, cx);
+    }
+
+    fn on_select_tab_2(&mut self, _: &SelectTab2, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(2, window, cx);
+    }
+
+    fn on_select_tab_3(&mut self, _: &SelectTab3, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(3, window, cx);
+    }
+
+    fn on_select_tab_4(&mut self, _: &SelectTab4, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(4, window, cx);
+    }
+
+    fn on_select_tab_5(&mut self, _: &SelectTab5, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(5, window, cx);
+    }
+
+    fn on_select_tab_6(&mut self, _: &SelectTab6, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(6, window, cx);
+    }
+
+    fn on_select_tab_7(&mut self, _: &SelectTab7, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(7, window, cx);
+    }
+
+    fn on_select_tab_8(&mut self, _: &SelectTab8, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(8, window, cx);
+    }
+
+    fn on_select_tab_9(&mut self, _: &SelectTab9, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab_number(9, window, cx);
     }
 
     fn on_open_external_editor(
@@ -1524,7 +1789,9 @@ impl BoardView {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
+        if self.new_project_modal.is_some() {
+            self.close_new_project_modal(window, cx);
+        } else if self.editor.is_some() {
             self.close_card_editor(window, cx);
         } else if self.show_help {
             self.show_help = false;
@@ -1711,14 +1978,8 @@ impl BoardView {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let file_name = self
-            .board_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("board.md")
-            .to_string();
-        let total = self.doc.total_cards();
-        let done = self.doc.done_cards();
+        let total = self.doc.standard_total_cards();
+        let done = self.doc.standard_done_cards();
         let can_undo = self.history.can_undo();
         let can_redo = self.history.can_redo();
         let done_sync = self.settings.done_auto_check;
@@ -1728,7 +1989,7 @@ impl BoardView {
 
         div()
             .w_full()
-            .h(px(44.0))
+            .h(px(42.0))
             .px(px(10.0))
             .flex()
             .items_center()
@@ -1744,7 +2005,7 @@ impl BoardView {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .overflow_hidden()
                     .child(
                         div()
@@ -1756,23 +2017,13 @@ impl BoardView {
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .max_w(px(140.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .flex_shrink_0()
                             .px(px(6.0))
-                            .py(px(2.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
                             .bg(t.card_bg)
                             .border_1()
                             .border_color(t.border)
-                            .rounded(px(5.0))
-                            .text_size(px(11.0))
-                            .text_color(t.text_secondary)
-                            .child(file_name),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
                             .text_size(px(11.0))
                             .text_color(t.text_muted)
                             .child(format!("{done}/{total} ✓")),
@@ -1786,14 +2037,14 @@ impl BoardView {
                     .flex_shrink_0()
                     .child(
                         self.toolbar_button("btn-open", "Open", false, dialogs_disabled)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_open_file_dialog(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_open_file_dialog(window, cx);
                             })),
                     )
                     .child(
                         self.toolbar_button("btn-new", "New", false, dialogs_disabled)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_new_file_dialog(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_project_modal(window, cx);
                             })),
                     )
                     .child(
@@ -1821,11 +2072,7 @@ impl BoardView {
                     .child(
                         self.toolbar_button(
                             "btn-done-sync",
-                            if done_sync {
-                                "Auto ✓"
-                            } else {
-                                "Auto ○"
-                            },
+                            if done_sync { "Auto ✓" } else { "Auto ○" },
                             done_sync,
                             false,
                         )
@@ -1853,33 +2100,165 @@ impl BoardView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_theme(cx);
                             })),
-                    )
-                    .child(
+                    ),
+            )
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let labels = compute_tab_labels(&self.open_tabs);
+        let can_close = self.open_tabs.len() > 1;
+        let active_idx = self.active_tab_index;
+        let disabled = self.is_dialog_open;
+
+        div()
+            .w_full()
+            .h(px(34.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .bg(t.bar_bg)
+            .border_b_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("project-tab-strip")
+                    .h_full()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .overflow_x_scroll()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(labels.into_iter().enumerate().map(|(idx, raw_label)| {
+                        let is_active = idx == active_idx;
+                        let display = truncate_tab_label(&raw_label, 22);
                         div()
-                            .id("btn-add-col-top")
+                            .id(SharedString::from(format!("proj-tab-{idx}")))
                             .flex_shrink_0()
-                            .h(px(27.0))
-                            .px(px(8.5))
+                            .h(px(25.0))
+                            .pl(px(9.0))
+                            .pr(if can_close { px(4.0) } else { px(9.0) })
                             .flex()
                             .items_center()
-                            .bg(t.accent)
+                            .gap(px(6.0))
                             .rounded(px(6.0))
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.accent_text)
+                            .border_1()
+                            .border_color(if is_active { t.accent } else { t.border })
+                            .bg(if is_active { t.card_bg } else { t.bg })
                             .cursor(CursorStyle::PointingHand)
-                            .hover(move |s| s.bg(t.accent_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_add_column(window, cx);
+                            .when(!is_active, |el| {
+                                el.hover(move |s| {
+                                    s.bg(t.card_hover).border_color(t.border_hover)
+                                })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    if this.open_tabs.len() > 1 {
+                                        this.close_tab(idx, window, cx);
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_to_tab(idx, window, cx);
                             }))
-                            .child("+ Col"),
-                    ),
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(999.0))
+                                    .bg(if is_active { t.accent } else { t.border_subtle }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .font_weight(if is_active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active {
+                                        t.text_primary
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .child(display),
+                            )
+                            .when(can_close, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("proj-tab-close-{idx}")))
+                                        .flex_shrink_0()
+                                        .w(px(17.0))
+                                        .h(px(17.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(t.danger_bg).text_color(t.danger))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(idx, window, cx);
+                                        }))
+                                        .child("×"),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                div()
+                    .id("btn-tab-add")
+                    .flex_shrink_0()
+                    .h(px(25.0))
+                    .w(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.card_bg)
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if disabled {
+                        t.text_muted
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor(if disabled {
+                        CursorStyle::Arrow
+                    } else {
+                        CursorStyle::PointingHand
+                    })
+                    .when(!disabled, |el| {
+                        el.hover(move |s| {
+                            s.bg(t.accent_soft)
+                                .border_color(t.accent)
+                                .text_color(t.accent)
+                        })
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_project_modal(window, cx);
+                    }))
+                    .child("+"),
             )
     }
 
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let all_tags = self.doc.all_tags();
+        let all_tags = self.doc.standard_tags();
         let has_query = !self.search_input.read(cx).text().is_empty();
         let has_any_filter =
             has_query || self.active_tag_filter.is_some() || self.active_priority_filter.is_some();
@@ -2083,7 +2462,7 @@ impl BoardView {
 
     fn render_card(
         &self,
-        col_idx: usize,
+        slot: usize,
         card_idx_in_col: usize,
         card: &Card,
         today: chrono::NaiveDate,
@@ -2120,6 +2499,7 @@ impl BoardView {
         div()
             .id(SharedString::from(format!("card-{card_id}")))
             .w_full()
+            .min_w_0()
             .p(px(10.0))
             .flex()
             .flex_col()
@@ -2151,16 +2531,17 @@ impl BoardView {
             .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
                 if dragged.card_id != card_id {
                     this.mutate_board(None, cx, |doc, done_sync| {
-                        doc.move_card(dragged.card_id, col_idx, Some(card_idx_in_col), done_sync)
+                        let dst_ci = doc.ensure_standard_column(slot);
+                        doc.move_card(dragged.card_id, dst_ci, Some(card_idx_in_col), done_sync)
                     });
-                    this.selected_col = col_idx;
+                    this.selected_col = slot;
                     this.selected_card_id = Some(dragged.card_id);
                     cx.notify();
                 }
             }))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 this.inline_mode = InlineInputMode::None;
-                this.selected_col = col_idx;
+                this.selected_col = slot;
                 this.selected_card_id = Some(card_id);
                 if ev.click_count() >= 2 {
                     this.open_card_editor(card_id, window, cx);
@@ -2196,7 +2577,7 @@ impl BoardView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.selected_col = col_idx;
+                                this.selected_col = slot;
                                 this.selected_card_id = Some(card_id);
                                 this.mutate_board(None, cx, |doc, _| {
                                     doc.toggle_card_checked(card_id)
@@ -2225,6 +2606,7 @@ impl BoardView {
                 el.child(
                     div()
                         .pl(px(24.0))
+                        .min_w_0()
                         .text_size(px(11.5))
                         .line_height(px(15.0))
                         .text_color(t.text_muted)
@@ -2314,23 +2696,25 @@ impl BoardView {
 
     fn render_column(
         &self,
-        col_idx: usize,
+        slot: usize,
+        col_idx: Option<usize>,
         search_lower: &str,
         today: chrono::NaiveDate,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = self.theme;
-        let col = &self.doc.columns[col_idx];
-        let col_id = col.id;
-        let col_name = col.name.clone();
-        let is_done_col = col.is_done_column();
-        let is_selected_col = self.selected_col == col_idx;
-        let total_in_col = col.card_count();
+        let col_opt = col_idx.and_then(|ci| self.doc.columns.get(ci));
+        let col_name = col_opt
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| STANDARD_COLUMN_NAMES[slot].to_string());
+        let is_done_col = slot == 2;
+        let is_selected_col = self.selected_col == slot;
+        let total_in_col = col_opt.map_or(0, |c| c.card_count());
 
-        // Collapsed Done rail
+        // Collapsed Done rail (Todo & Doing automatically expand to fill the remaining width)
         if is_done_col && self.settings.done_collapsed {
             return div()
-                .id(SharedString::from(format!("col-collapsed-{col_id}")))
+                .id(SharedString::from(format!("col-collapsed-{slot}")))
                 .w(px(46.0))
                 .h_full()
                 .flex_shrink_0()
@@ -2341,7 +2725,11 @@ impl BoardView {
                 .gap(px(8.0))
                 .bg(t.column_bg)
                 .border_1()
-                .border_color(t.border)
+                .border_color(if is_selected_col {
+                    t.border_hover
+                } else {
+                    t.border
+                })
                 .rounded(px(10.0))
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.border_color(t.accent))
@@ -2350,9 +2738,10 @@ impl BoardView {
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
                     this.mutate_board(None, cx, |doc, done_sync| {
-                        doc.move_card(dragged.card_id, col_idx, None, done_sync)
+                        let dst_ci = doc.ensure_standard_column(slot);
+                        doc.move_card(dragged.card_id, dst_ci, None, done_sync)
                     });
-                    this.selected_col = col_idx;
+                    this.selected_col = slot;
                     this.selected_card_id = None;
                     cx.notify();
                 }))
@@ -2379,33 +2768,28 @@ impl BoardView {
                 .into_any_element();
         }
 
-        let renaming_input = match &self.inline_mode {
-            InlineInputMode::RenameColumn {
-                col_idx: idx,
-                input,
-                ..
-            } if *idx == col_idx => Some(input.clone()),
-            _ => None,
-        };
         let adding_card_input = match &self.inline_mode {
             InlineInputMode::AddCard {
-                col_idx: idx,
+                slot: s,
                 input,
                 ..
-            } if *idx == col_idx => Some(input.clone()),
+            } if *s == slot => Some(input.clone()),
             _ => None,
         };
 
-        let matching_cards: Vec<(usize, &Card)> = col
-            .cards()
-            .enumerate()
-            .filter(|(_, c)| self.card_matches_filters(c, search_lower))
-            .collect();
+        let matching_cards: Vec<(usize, &Card)> = col_opt
+            .map(|col| {
+                col.cards()
+                    .enumerate()
+                    .filter(|(_, c)| self.card_matches_filters(c, search_lower))
+                    .collect()
+            })
+            .unwrap_or_default();
         let shown_count = matching_cards.len();
 
         let mut cards_rendered = Vec::with_capacity(matching_cards.len());
         for (idx_in_col, card) in matching_cards {
-            cards_rendered.push(self.render_card(col_idx, idx_in_col, card, today, cx));
+            cards_rendered.push(self.render_card(slot, idx_in_col, card, today, cx));
         }
 
         let count_label = if shown_count == total_in_col {
@@ -2415,10 +2799,10 @@ impl BoardView {
         };
 
         div()
-            .id(SharedString::from(format!("col-{col_id}")))
-            .w(px(296.0))
+            .id(SharedString::from(format!("col-slot-{slot}")))
+            .flex_1()
+            .min_w_0()
             .h_full()
-            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(t.column_bg)
@@ -2442,25 +2826,21 @@ impl BoardView {
                     .gap(px(6.0))
                     .border_b_1()
                     .border_color(t.border)
-                    .child(if let Some(inp) = renaming_input {
-                        div().flex_1().min_w_0().child(inp).into_any_element()
-                    } else {
+                    .child(
                         div()
-                            .id(SharedString::from(format!("col-title-{col_id}")))
+                            .id(SharedString::from(format!("col-title-{slot}")))
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .cursor(CursorStyle::PointingHand)
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                                this.selected_col = col_idx;
-                                if ev.click_count() >= 2 {
-                                    this.start_rename_column(col_idx, window, cx);
-                                } else {
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected_col = slot;
+                                this.selected_card_id =
+                                    this.visible_card_ids_in_col(slot, cx).first().copied();
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -2470,7 +2850,7 @@ impl BoardView {
                                     .rounded(px(999.0))
                                     .bg(if is_done_col {
                                         t.success
-                                    } else if col_idx == 0 {
+                                    } else if slot == 0 {
                                         t.accent
                                     } else {
                                         t.warning
@@ -2480,6 +2860,7 @@ impl BoardView {
                                 div()
                                     .min_w_0()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
@@ -2495,74 +2876,31 @@ impl BoardView {
                                     .text_size(px(11.0))
                                     .text_color(t.text_muted)
                                     .child(count_label),
-                            )
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("col-ren-{col_id}")))
-                                    .px(px(5.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_muted)
-                                    .cursor(CursorStyle::PointingHand)
-                                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_rename_column(col_idx, window, cx);
-                                    }))
-                                    .child("Ren"),
-                            )
-                            .when(is_done_col, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("col-fold-{col_id}")))
-                                        .px(px(5.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_muted)
-                                        .cursor(CursorStyle::PointingHand)
-                                        .hover(move |s| {
-                                            s.bg(t.card_hover).text_color(t.text_primary)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_done_collapsed(cx);
-                                        }))
-                                        .child("»"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("col-del-{col_id}")))
-                                    .px(px(5.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_muted)
-                                    .cursor(CursorStyle::PointingHand)
-                                    .hover(move |s| s.bg(t.danger_bg).text_color(t.danger))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.mutate_board(
-                                            Some("Column deleted (Ctrl+Z to undo)"),
-                                            cx,
-                                            |doc, _| doc.delete_column(col_idx),
-                                        );
-                                    }))
-                                    .child("×"),
                             ),
-                    ),
+                    )
+                    .when(is_done_col, |el| {
+                        el.child(
+                            div()
+                                .id("col-fold-done")
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(t.text_muted)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_done_collapsed(cx);
+                                }))
+                                .child("»"),
+                        )
+                    }),
             )
             // Cards vertical scroll list + full-area drop target for empty/tail drops
             .child(
                 div()
-                    .id(SharedString::from(format!("col-scroll-{col_id}")))
+                    .id(SharedString::from(format!("col-scroll-{slot}")))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -2573,9 +2911,10 @@ impl BoardView {
                     .drag_over::<DraggedCard>(move |style, _, _, _| style.bg(t.drop_highlight))
                     .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
                         this.mutate_board(None, cx, |doc, done_sync| {
-                            doc.move_card(dragged.card_id, col_idx, None, done_sync)
+                            let dst_ci = doc.ensure_standard_column(slot);
+                            doc.move_card(dragged.card_id, dst_ci, None, done_sync)
                         });
-                        this.selected_col = col_idx;
+                        this.selected_col = slot;
                         this.selected_card_id = Some(dragged.card_id);
                         this.clamp_selection(cx);
                         cx.notify();
@@ -2618,7 +2957,7 @@ impl BoardView {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("add-ok-{col_id}")))
+                                            .id(SharedString::from(format!("add-ok-{slot}")))
                                             .px(px(10.0))
                                             .py(px(4.0))
                                             .rounded(px(5.0))
@@ -2634,7 +2973,7 @@ impl BoardView {
                                     )
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("add-cancel-{col_id}")))
+                                            .id(SharedString::from(format!("add-cancel-{slot}")))
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .rounded(px(5.0))
@@ -2650,7 +2989,7 @@ impl BoardView {
                             .into_any_element()
                     } else {
                         div()
-                            .id(SharedString::from(format!("btn-add-card-{col_id}")))
+                            .id(SharedString::from(format!("btn-add-card-{slot}")))
                             .w_full()
                             .py(px(5.0))
                             .px(px(8.0))
@@ -2660,7 +2999,7 @@ impl BoardView {
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_add_card(col_idx, window, cx);
+                                this.start_add_card(slot, window, cx);
                             }))
                             .child("+ Add card")
                             .into_any_element()
@@ -2669,98 +3008,171 @@ impl BoardView {
             .into_any_element()
     }
 
-    fn render_add_column_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_new_project_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let modal = self.new_project_modal.as_ref()?;
         let t = self.theme;
-        if let InlineInputMode::AddColumn { input, .. } = &self.inline_mode {
-            div()
-                .w(px(260.0))
-                .flex_shrink_0()
-                .p(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .bg(t.column_bg)
-                .border_1()
-                .border_color(t.accent)
-                .rounded(px(10.0))
-                .child(input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("btn-addcol-ok")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(t.accent)
-                                .text_size(px(12.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(t.accent_text)
-                                .cursor(CursorStyle::PointingHand)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_inline_input(window, cx);
-                                }))
-                                .child("Add Column"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-addcol-cancel")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .text_size(px(12.0))
-                                .text_color(t.text_muted)
-                                .cursor(CursorStyle::PointingHand)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_inline_input(window, cx);
-                                }))
-                                .child("Cancel"),
-                        ),
-                )
-                .into_any_element()
+        let raw_text = modal.input.read(cx).text().to_string();
+        let preview = if raw_text.trim().is_empty() {
+            (
+                "Creates ~\\Documents\\BoardDesk\\<name>.md".to_string(),
+                t.text_muted,
+            )
         } else {
+            match sanitize_project_name(&raw_text) {
+                Ok(safe) => (
+                    format!("Target: ~\\Documents\\BoardDesk\\{safe}.md"),
+                    t.accent,
+                ),
+                Err(err) => (err, t.danger),
+            }
+        };
+        let error_msg = modal.error_msg.clone();
+
+        Some(
             div()
-                .id("btn-add-col-ghost")
-                .w(px(200.0))
-                .h(px(46.0))
-                .flex_shrink_0()
-                .px(px(12.0))
+                .id("new-project-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(t.overlay_bg)
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(t.column_bg)
-                .border_1()
-                .border_color(t.border)
-                .rounded(px(10.0))
-                .text_size(px(12.5))
-                .text_color(t.text_muted)
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| s.border_color(t.accent).text_color(t.text_primary))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.start_add_column(window, cx);
-                }))
-                .child("+ Add Column")
-                .into_any_element()
-        }
+                .p(px(14.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_new_project_modal(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("new-project-card")
+                        .w(px(380.0))
+                        .max_w_full()
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .bg(t.bar_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .rounded(px(10.0))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.text_primary)
+                                        .child("New Project Board"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-new-proj-close")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_new_project_modal(window, cx);
+                                        }))
+                                        .child("Esc"),
+                                ),
+                        )
+                        .child(modal.input.clone())
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(preview.1)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(preview.0),
+                        )
+                        .when_some(error_msg, |el, msg| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.danger_bg)
+                                    .text_size(px(11.5))
+                                    .text_color(t.danger)
+                                    .child(msg),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("btn-new-proj-cancel")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(px(12.0))
+                                        .text_color(t.text_secondary)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_new_project_modal(window, cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-new-proj-create")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.accent)
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent_text)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(t.accent_hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_new_project_modal(window, cx);
+                                        }))
+                                        .child("Create (Enter)"),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_card_drawer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ed = self.editor.as_ref()?;
         let t = self.theme;
         let card_id = ed.card_id;
-        let current_col_idx = self.doc.find_card(card_id).map(|(ci, _, _)| ci);
+        let current_slot = self
+            .doc
+            .find_card(card_id)
+            .and_then(|(ci, _, _)| self.doc.slot_for_column(ci));
         let checked = ed.checked;
         let priority = ed.priority;
         let error_msg = ed.error_msg.clone();
-        let columns_info: Vec<(usize, String)> = self
-            .doc
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (i, c.name.clone()))
+        let slots = self.doc.standard_column_slots();
+        let columns_info: Vec<(usize, String)> = (0..STANDARD_COLUMN_COUNT)
+            .map(|slot| {
+                let name = slots[slot]
+                    .map(|ci| self.doc.columns[ci].name.clone())
+                    .unwrap_or_else(|| STANDARD_COLUMN_NAMES[slot].to_string());
+                (slot, name)
+            })
             .collect();
 
         let prio_options: [(Option<Priority>, &str); 4] = [
@@ -2973,10 +3385,10 @@ impl BoardView {
                                         .items_center()
                                         .gap(px(4.0))
                                         .flex_wrap()
-                                        .children(columns_info.into_iter().map(|(ci, cname)| {
-                                            let is_cur = current_col_idx == Some(ci);
+                                        .children(columns_info.into_iter().map(|(slot_i, cname)| {
+                                            let is_cur = current_slot == Some(slot_i);
                                             div()
-                                                .id(SharedString::from(format!("ed-col-{ci}")))
+                                                .id(SharedString::from(format!("ed-col-{slot_i}")))
                                                 .px(px(7.0))
                                                 .py(px(3.0))
                                                 .rounded(px(5.0))
@@ -2995,7 +3407,7 @@ impl BoardView {
                                                 })
                                                 .cursor(CursorStyle::PointingHand)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.move_drawer_card_to_column(ci, cx);
+                                                    this.move_drawer_card_to_slot(slot_i, cx);
                                                 }))
                                                 .child(cname)
                                         })),
@@ -3313,12 +3725,14 @@ impl BoardView {
             ("Enter / e", "Edit selected card"),
             ("Space", "Toggle Done [ ] / [x]"),
             ("d / Delete", "Delete card (Ctrl+Z undo)"),
-            ("c / r", "Add / rename column"),
             ("x", "Collapse / expand Done"),
         ];
-        let inline_keys = [
-            ("Enter", "Confirm / return to board"),
-            ("Esc", "Cancel / clear & return to board"),
+        let project_tabs = [
+            ("Ctrl+N", "New project tab"),
+            ("Ctrl+O", "Open .md file in tab"),
+            ("Ctrl+W", "Close current tab"),
+            ("Ctrl+Tab / Shift+Tab", "Next / previous tab"),
+            ("Ctrl+1 .. Ctrl+9", "Jump to tab 1..9"),
         ];
         let drawer_keys = [
             ("Tab / Shift+Tab", "Cycle Title → Tags → Due → Notes"),
@@ -3334,9 +3748,9 @@ impl BoardView {
             ("/  or  Ctrl+F", "Focus search bar"),
             ("1 / 2 / 3 / 0", "Filter !high / !med / !low / All"),
             ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
-            ("Ctrl+O / Ctrl+N", "Open / New .md board"),
             ("Ctrl+E / Ctrl+T", "External editor / Theme"),
             ("?  or  F1", "Toggle this help modal"),
+            ("Esc", "Close modal or clear filters"),
         ];
 
         Some(
@@ -3441,8 +3855,8 @@ impl BoardView {
                                         .flex_col()
                                         .gap(px(9.0))
                                         .child(self.render_help_group("BOARD NAVIGATION", &board_nav))
-                                        .child(self.render_help_group("CARDS & COLUMNS", &board_cards))
-                                        .child(self.render_help_group("INLINE INPUTS & SEARCH", &inline_keys)),
+                                        .child(self.render_help_group("CARDS & BOARD", &board_cards))
+                                        .child(self.render_help_group("PROJECT TABS", &project_tabs)),
                                 )
                                 .child(
                                     div()
@@ -3541,10 +3955,11 @@ impl Render for BoardView {
         let t = self.theme;
         let search_lower = self.search_input.read(cx).text().trim().to_lowercase();
         let today = Local::now().date_naive();
+        let slots = self.doc.standard_column_slots();
 
-        let mut columns = Vec::with_capacity(self.doc.columns.len());
-        for ci in 0..self.doc.columns.len() {
-            columns.push(self.render_column(ci, &search_lower, today, cx));
+        let mut columns = Vec::with_capacity(STANDARD_COLUMN_COUNT);
+        for (slot, col_idx) in slots.into_iter().enumerate() {
+            columns.push(self.render_column(slot, col_idx, &search_lower, today, cx));
         }
 
         div()
@@ -3570,8 +3985,6 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_edit_card))
             .on_action(cx.listener(Self::on_toggle_card_done))
             .on_action(cx.listener(Self::on_delete_selected_card))
-            .on_action(cx.listener(Self::on_add_column))
-            .on_action(cx.listener(Self::on_rename_column))
             .on_action(cx.listener(Self::on_toggle_done_collapse))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_filter_priority_high))
@@ -3580,6 +3993,18 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_filter_priority_clear))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_select_tab_1))
+            .on_action(cx.listener(Self::on_select_tab_2))
+            .on_action(cx.listener(Self::on_select_tab_3))
+            .on_action(cx.listener(Self::on_select_tab_4))
+            .on_action(cx.listener(Self::on_select_tab_5))
+            .on_action(cx.listener(Self::on_select_tab_6))
+            .on_action(cx.listener(Self::on_select_tab_7))
+            .on_action(cx.listener(Self::on_select_tab_8))
+            .on_action(cx.listener(Self::on_select_tab_9))
             .on_action(cx.listener(Self::on_open_external_editor))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_undo))
@@ -3587,25 +4012,26 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_toggle_help))
             .child(self.render_toolbar(cx))
+            .child(self.render_tab_bar(cx))
             .child(self.render_filter_bar(cx))
             .children(self.render_conflict_banner(cx))
-            // Main horizontal Kanban canvas
+            // Clean 3-column equal-width Kanban canvas (zero horizontal clipping/scrollbar)
             .child(
                 div()
                     .id("board-canvas")
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_x_scroll()
-                    .p(px(14.0))
+                    .overflow_hidden()
+                    .p(px(12.0))
                     .flex()
-                    .items_start()
+                    .items_stretch()
                     .gap(px(12.0))
-                    .children(columns)
-                    .child(self.render_add_column_slot(cx)),
+                    .children(columns),
             )
             .child(self.render_status_bar(cx))
             .children(self.render_card_drawer(cx))
+            .children(self.render_new_project_modal(cx))
             .children(self.render_help_overlay(cx))
     }
 }
@@ -3701,10 +4127,13 @@ mod tests {
             "h", "left", "l", "right", "k", "up", "j", "down",
             "shift-h", "shift-left", "alt-left", "shift-l", "shift-right", "alt-right",
             "shift-k", "shift-up", "alt-up", "shift-j", "shift-down", "alt-down",
-            "n", "enter", "e", "space", "delete", "d", "c", "r", "x",
+            "n", "enter", "e", "space", "delete", "d", "x",
             "/", "1", "2", "3", "0", "?", "f1",
             "ctrl-z", "ctrl-y", "ctrl-shift-z",
-            "ctrl-o", "ctrl-n", "ctrl-e", "ctrl-f", "ctrl-t", "escape",
+            "ctrl-o", "ctrl-n", "ctrl-w", "ctrl-tab", "ctrl-shift-tab",
+            "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5",
+            "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
+            "ctrl-e", "ctrl-f", "ctrl-t", "escape",
             "tab", "shift-tab", "ctrl-enter",
             "alt-0", "alt-1", "alt-2", "alt-3",
             "alt-d", "alt-t", "alt-shift-t", "ctrl-delete",
@@ -3715,5 +4144,7 @@ mod tests {
                 "GPUI failed to parse keystroke: {s}"
             );
         }
+        assert_eq!(truncate_tab_label("WireBench", 22), "WireBench");
+        assert_eq!(truncate_tab_label("日本語プロジェクト名前テスト", 5), "日本語プロ…");
     }
 }
