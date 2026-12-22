@@ -1,0 +1,161 @@
+# BoardDesk
+
+[日本語](README.md) | [English](README.en.md) | 简体中文
+
+基于 **Rust + GPUI** 构建的 Windows 超轻量本地 Markdown 看板应用。
+
+每个项目标签页直接对应一个本地 `.md` 文件，可与常用编辑器（Zed / VS Code / Vim 等）无缝协作，并在保存时无损保留 YAML frontmatter、注释、代码块及额外的 `##` 章节。
+
+![BoardDesk Dark Theme](docs/images/boarddesk-dark.png)
+
+<details>
+<summary>浅色主题（Light Theme）截图</summary>
+
+![BoardDesk Light Theme](docs/images/boarddesk-light.png)
+
+</details>
+
+---
+
+## 主要功能
+
+### 1. 三列等宽自适应布局（Todo / Doing / Done）
+- `Todo` / `Doing` / `Done` 三列自动等宽适应窗口宽度，无需横向滚动即可纵览全部任务。
+- 按下 `x` 键（或点击标题栏按钮）可切换 **隐藏 Done 列（Hide Done）**，折叠后 `Todo` 与 `Doing` 会自动扩展铺满窗口宽度。
+
+### 2. 多项目 Markdown 标签栏
+- **1 个标签页 = 1 个 `.md` 文件**，轻松在多个看板项目之间快速切换。
+- 新建标签页默认保存在 `%USERPROFILE%\Documents\BoardDesk\<name>.md`，也可直接打开已有 `.md` 文件（已打开时自动聚焦到对应标签页）。
+- 支持 `Ctrl+Tab` / `Ctrl+Shift+Tab`（循环切换）、`Ctrl+1`〜`Ctrl+9`（直接跳转）、`Ctrl+N`（新建）、`Ctrl+O`（打开）、`Ctrl+W`（仅关闭标签页，不删除 `.md` 文件）。
+
+### 3. 无损 Round-Trip Markdown 引擎与实时监控
+- **完整保留既有格式**：保存时原样保留 YAML frontmatter、H1 标题、HTML 注释、代码围栏、额外的 `##` 章节、UTF-8 BOM、换行符（CRLF / LF）以及末尾换行。
+- **OneDrive 安全的原子保存**：先写入同目录临时文件并执行 `sync_all()` 再原子重命名；遇到 OneDrive 或 Windows Defender 短暂占用文件时自动退避重试。
+- **实时文件监控与冲突横幅**：监控父目录以可靠捕获外部编辑（包括原子重命名保存）并安全自动重载。若本地有未保存修改且磁盘文件同时发生变化，会显示 **冲突横幅（Reload / Overwrite）** 防止误覆盖。
+
+### 4. 100% 键盘驱动体验
+- **类 Vim 看板导航**：使用 `h / j / k / l` 或方向键导航，`Shift` / `Alt` 组合键跨列移动或排序，`n` 快速新建，`Space` 切换复选框，`d` / `Delete` 删除（支持 `Ctrl+Z` / `Ctrl+Y` 撤销/重做）。
+- **Edit Card 抽屉**：按 `Enter` / `e`（或双击）打开，通过 `Tab` / `Shift+Tab` 在 **Title → Tags → Due Date → Detail Notes** 四个字段间循环切换；同时支持 `Alt+0..3`（优先级）、`Alt+D`（完成切换）、`Alt+T` / `Alt+Shift+T`（设为今天 / 清除截止日期）与 `Alt+←` / `Alt+→`（移动列）。
+- **快捷键帮助弹窗**：随时按 `?` 或 `F1` 查看全部快捷键说明。
+
+### 5. Dark / Light 主题与单文件可执行程序
+- 按 `Ctrl+T` 或通过界面一键切换 **Dark / Light 主题**。已打开标签页、主题等配置自动保存至 `%APPDATA%\BoardDesk\settings.json`。
+- 以免安装的 **Windows x64 单文件可执行程序（`boarddesk.exe`）** 形式发布，并支持 `Ctrl+E` 一键用外部编辑器打开。
+
+---
+
+## 运行环境
+
+- **操作系统**：Windows 10 / 11 (x64)
+- **构建环境**：Rust 工具链（支持 Edition 2024，MSVC 目标 `x86_64-pc-windows-msvc`）及 Windows SDK（资源编译器 `rc.exe`）
+
+---
+
+## 下载（Windows x64）
+
+从 [Releases](https://github.com/dekunocode/BoardDesk/releases) 下载 `boarddesk.exe` 即可直接运行（免安装单文件可执行程序）。每个版本均附带用于校验的 `SHA256SUMS.txt`。
+
+---
+
+## Markdown 格式示例
+
+```markdown
+## Todo
+
+- [ ] Ship Phase 1 MVP #rust #gpui !high due:2026-12-31
+  Indented lines (2+ spaces or tab) become card detail notes.
+
+## Doing
+
+## Done
+```
+
+- `## Todo`、`## Doing`、`## Done` 对应看板三列（其他 `##` 章节会在保存时原样保留）
+- `- [ ]` / `- [x]` 定义卡片
+- 行内元数据：`#tag`（支持多个）、`!high` / `!med` / `!low`、`due:YYYY-MM-DD`
+- 卡片正下方的缩进行（2 个及以上空格或制表符）会作为详情备注保留
+
+---
+
+## 键盘快捷键
+
+### 看板操作
+| 快捷键 | 功能 |
+| --- | --- |
+| `h / j / k / l` / 方向键 | 在列与卡片之间移动 |
+| `Shift + H / L` / `Shift + ← / →` / `Alt + ← / →` | 跨列移动卡片（支持 Done 自动勾选同步选项） |
+| `Shift + J / K` / `Shift + ↑ / ↓` / `Alt + ↑ / ↓` | 在当前列内调整卡片顺序 |
+| `n` | 在当前列快速新建卡片 |
+| `Enter` / `e` / 双击 | 打开 Edit Card 抽屉 |
+| `Space` | 切换复选框 `[ ]` / `[x]` |
+| `d` / `Delete` | 删除选中卡片（可撤销） |
+| `x` | 切换 Done 列折叠（Hide Done） |
+| `/` / `Ctrl+F` | 聚焦搜索框（`Enter` 保留筛选返回看板，`Esc` 清除） |
+| `1` / `2` / `3` / `0` | 优先级快速筛选（`!high` / `!med` / `!low` / All） |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
+| `Ctrl+E` | 在外部编辑器中打开 |
+| `Ctrl+T` | 切换 Dark / Light 主题 |
+| `?` / `F1` | 打开快捷键帮助弹窗 |
+| `Esc` | 关闭弹层或清除筛选 |
+
+### 项目标签页
+| 快捷键 | 功能 |
+| --- | --- |
+| `Ctrl+N` / `+` | 新建项目标签页（`%USERPROFILE%\Documents\BoardDesk\<name>.md`） |
+| `Ctrl+O` | 打开已有 `.md` 文件（已打开时自动聚焦） |
+| `Ctrl+W` / `×` / 中键点击 | 关闭标签页（不删除 `.md` 文件） |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换到下一个 / 上一个标签页 |
+| `Ctrl+1` 〜 `Ctrl+9` | 直接跳转到标签页 1〜9 |
+
+### Edit Card 抽屉
+| 快捷键 | 功能 |
+| --- | --- |
+| `Tab` / `Shift+Tab` | 循环切换 Title → Tags → Due Date → Detail Notes |
+| `Ctrl+Enter` | 保存并关闭 |
+| `Esc` | 取消并关闭 |
+| `Alt+0` / `Alt+1` / `Alt+2` / `Alt+3` | 设置优先级（None / `!high` / `!med` / `!low`） |
+| `Alt+D` | 切换 Done / Open |
+| `Alt+T` / `Alt+Shift+T` | 将截止日期设为今天 / 清除截止日期 |
+| `Alt+←` / `Alt+→` | 将卡片移至上一列 / 下一列 |
+| `Ctrl+Delete` | 删除卡片（可在看板按 `Ctrl+Z` 撤销） |
+
+---
+
+## 构建、测试与运行
+
+```powershell
+# 运行单元测试
+cargo test
+
+# 静态检查（警告视为错误）
+cargo clippy --all-targets -- -D warnings
+
+# 发布构建（已嵌入图标与版本信息）
+cargo build --release
+
+# 运行
+.\target\release\boarddesk.exe
+```
+
+---
+
+## 项目结构
+
+```text
+├── .github/workflows/    # Windows x64 发布自动构建工作流
+├── docs/images/          # README 截图 (Dark / Light)
+├── resources/            # Win32 应用图标与版本信息 (.rc / .ico)
+└── src/
+    ├── main.rs           # 应用启动与窗口配置
+    ├── settings.rs       # JSON 配置、标签页列表与主题持久化
+    ├── watcher.rs        # 父目录文件监控与变更分类
+    ├── win32.rs          # Win32 窗口集成
+    ├── markdown/         # 无损 Markdown 解析器、数据模型与原子写入
+    └── ui/               # GPUI 看板视图、文本输入与 Dark/Light 主题
+```
+
+---
+
+## 许可证
+
+This project is licensed under the **MIT License** (Copyright (c) 2026 deku) — 详情请参阅 [LICENSE](LICENSE)。
