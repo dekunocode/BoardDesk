@@ -35,11 +35,13 @@ impl ThemeMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
+    pub is_dark: bool,
     pub bg: Hsla,
     pub bar_bg: Hsla,
     pub column_bg: Hsla,
     pub card_bg: Hsla,
     pub card_hover: Hsla,
+    pub card_selected_bg: Hsla,
     pub card_elevated: Hsla,
     pub border: Hsla,
     pub border_subtle: Hsla,
@@ -67,11 +69,13 @@ pub struct Theme {
 impl Theme {
     pub fn dark() -> Self {
         Self {
+            is_dark: true,
             bg: rgb(0x111318).into(),
             bar_bg: rgb(0x171a21).into(),
             column_bg: rgb(0x191d25).into(),
             card_bg: rgb(0x212631).into(),
             card_hover: rgb(0x282e3b).into(),
+            card_selected_bg: rgb(0x242e3f).into(),
             card_elevated: rgb(0x2c3342).into(),
             border: rgb(0x2b3240).into(),
             border_subtle: rgb(0x3a4354).into(),
@@ -99,11 +103,13 @@ impl Theme {
 
     pub fn light() -> Self {
         Self {
+            is_dark: false,
             bg: rgb(0xf1f5f9).into(),
             bar_bg: rgb(0xe2e8f0).into(),
             column_bg: rgb(0xe9eef5).into(),
             card_bg: rgb(0xffffff).into(),
             card_hover: rgb(0xf8fafc).into(),
+            card_selected_bg: rgb(0xf0f9ff).into(),
             card_elevated: rgb(0xf1f5f9).into(),
             border: rgb(0xcbd5e1).into(),
             border_subtle: rgb(0x94a3b8).into(),

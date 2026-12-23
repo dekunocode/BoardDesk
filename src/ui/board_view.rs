@@ -5,7 +5,8 @@ use std::time::Duration;
 use chrono::Local;
 use gpui::{
     App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    transparent_black,
 };
 
 use crate::markdown::model::{normalize_notes_for_compare, sanitize_single_line};
@@ -350,9 +351,11 @@ pub struct BoardView {
     last_disk_content: String,
     history: History,
 
-    // Selection (standard slot 0..3 and optional selected card ID)
+    // Selection & scroll tracking
     selected_col: usize,
     selected_card_id: Option<u64>,
+    col_scroll_handles: [ScrollHandle; STANDARD_COLUMN_COUNT],
+    tab_scroll_handle: ScrollHandle,
 
     // Filters
     search_input: Entity<TextInput>,
@@ -440,7 +443,7 @@ impl BoardView {
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
-                TextInputEvent::Submit => {
+                TextInputEvent::Submit | TextInputEvent::SubmitContinue => {
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
@@ -460,6 +463,8 @@ impl BoardView {
             history: History::default(),
             selected_col: 0,
             selected_card_id: initial_card_id,
+            col_scroll_handles: std::array::from_fn(|_| ScrollHandle::new()),
+            tab_scroll_handle: ScrollHandle::new(),
             search_input,
             _search_sub: search_sub,
             active_tag_filter: None,
@@ -477,6 +482,7 @@ impl BoardView {
             toast_seq: 0,
         };
 
+        view.scroll_active_tab_into_view();
         view.start_watcher(cx);
         window.focus(&focus_handle, cx);
         view
@@ -693,6 +699,9 @@ impl BoardView {
         self.selected_col = 0;
         self.selected_card_id = None;
         self.clamp_selection(cx);
+        for handle in &self.col_scroll_handles {
+            handle.scroll_to_item(0);
+        }
         self.start_watcher(cx);
     }
 
@@ -749,6 +758,7 @@ impl BoardView {
                 self.active_tab_index = target_idx;
                 self.load_active_tab_content(target_path, content, cx);
                 self.sync_settings_tabs();
+                self.scroll_active_tab_into_view();
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -802,6 +812,7 @@ impl BoardView {
                     self.active_tab_index = existing;
                     self.load_active_tab_content(target_path, content, cx);
                     self.sync_settings_tabs();
+                    self.scroll_active_tab_into_view();
                     self.show_toast(
                         toast_override.unwrap_or_else(|| format!("Switched to {fname}")),
                         cx,
@@ -826,6 +837,7 @@ impl BoardView {
         self.active_tab_index = idx;
         self.load_active_tab_content(path, content, cx);
         self.sync_settings_tabs();
+        self.scroll_active_tab_into_view();
         self.show_toast(toast_override.unwrap_or_else(|| format!("Opened {fname}")), cx);
     }
 
@@ -861,6 +873,7 @@ impl BoardView {
             }
         }
         self.sync_settings_tabs();
+        self.scroll_active_tab_into_view();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -931,7 +944,9 @@ impl BoardView {
             &input,
             window,
             |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit => this.submit_new_project_modal(window, cx),
+                TextInputEvent::Submit | TextInputEvent::SubmitContinue => {
+                    this.submit_new_project_modal(window, cx)
+                }
                 TextInputEvent::Escape => this.close_new_project_modal(window, cx),
                 TextInputEvent::Changed => {
                     if let Some(m) = &mut this.new_project_modal {
@@ -1041,6 +1056,11 @@ impl BoardView {
 
     fn toggle_done_collapsed(&mut self, cx: &mut Context<Self>) {
         self.settings.done_collapsed = !self.settings.done_collapsed;
+        if self.settings.done_collapsed
+            && matches!(self.inline_mode, InlineInputMode::AddCard { slot: 2, .. })
+        {
+            self.inline_mode = InlineInputMode::None;
+        }
         save_settings(&self.settings);
         self.clamp_selection(cx);
         cx.notify();
@@ -1053,6 +1073,7 @@ impl BoardView {
         self.inline_mode = InlineInputMode::None;
         self.doc = prev;
         self.clamp_selection(cx);
+        self.scroll_selected_card_into_view(cx);
         self.save_board_to_disk(Some("Undone"), cx);
     }
 
@@ -1063,6 +1084,7 @@ impl BoardView {
         self.inline_mode = InlineInputMode::None;
         self.doc = next;
         self.clamp_selection(cx);
+        self.scroll_selected_card_into_view(cx);
         self.save_board_to_disk(Some("Redone"), cx);
     }
 
@@ -1149,6 +1171,7 @@ impl BoardView {
             window,
             |this, _, ev: &TextInputEvent, window, cx| match ev {
                 TextInputEvent::Submit => this.commit_inline_input(window, cx),
+                TextInputEvent::SubmitContinue => this.commit_inline_input_continue(window, cx),
                 TextInputEvent::Escape => this.cancel_inline_input(window, cx),
                 TextInputEvent::Changed => {}
             },
@@ -1162,6 +1185,24 @@ impl BoardView {
         cx.notify();
     }
 
+    fn add_inline_card(&mut self, slot: usize, text: &str, cx: &mut Context<Self>) {
+        let mut created_id = None;
+        self.mutate_board(Some("Card added"), cx, |doc, done_sync| {
+            let col_idx = doc.ensure_standard_column(slot);
+            created_id = doc.add_card(col_idx, text, done_sync);
+            created_id.is_some()
+        });
+        if let Some(id) = created_id {
+            self.selected_col = slot;
+            self.selected_card_id = Some(id);
+            self.clamp_selection(cx);
+            if self.selected_card_id != Some(id) {
+                self.show_toast("Card added (hidden by filter)", cx);
+            }
+            self.scroll_selected_card_into_view(cx);
+        }
+    }
+
     fn commit_inline_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = std::mem::replace(&mut self.inline_mode, InlineInputMode::None);
         match mode {
@@ -1169,20 +1210,27 @@ impl BoardView {
             InlineInputMode::AddCard { slot, input, .. } => {
                 let text = input.read(cx).text().trim().to_string();
                 if !text.is_empty() {
-                    let mut created_id = None;
-                    self.mutate_board(Some("Card added"), cx, |doc, done_sync| {
-                        let col_idx = doc.ensure_standard_column(slot);
-                        created_id = doc.add_card(col_idx, &text, done_sync);
-                        created_id.is_some()
-                    });
-                    if let Some(id) = created_id {
-                        self.selected_col = slot;
-                        self.selected_card_id = Some(id);
-                    }
+                    self.add_inline_card(slot, &text, cx);
                 }
             }
         }
         window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn commit_inline_input_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (slot, input) = match &self.inline_mode {
+            InlineInputMode::AddCard { slot, input, .. } => (*slot, input.clone()),
+            InlineInputMode::None => return,
+        };
+        let text = input.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.add_inline_card(slot, &text, cx);
+        input.update(cx, |inp, cx| inp.set_text_silent("", cx));
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -1245,7 +1293,9 @@ impl BoardView {
             &title_input,
             window,
             |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit => this.save_card_editor(window, cx),
+                TextInputEvent::Submit | TextInputEvent::SubmitContinue => {
+                    this.save_card_editor(window, cx)
+                }
                 TextInputEvent::Escape => this.close_card_editor(window, cx),
                 TextInputEvent::Changed => {
                     if let Some(ed) = &mut this.editor
@@ -1261,7 +1311,9 @@ impl BoardView {
             &tags_input,
             window,
             |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit => this.save_card_editor(window, cx),
+                TextInputEvent::Submit | TextInputEvent::SubmitContinue => {
+                    this.save_card_editor(window, cx)
+                }
                 TextInputEvent::Escape => this.close_card_editor(window, cx),
                 TextInputEvent::Changed => {}
             },
@@ -1270,7 +1322,9 @@ impl BoardView {
             &due_input,
             window,
             |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit => this.save_card_editor(window, cx),
+                TextInputEvent::Submit | TextInputEvent::SubmitContinue => {
+                    this.save_card_editor(window, cx)
+                }
                 TextInputEvent::Escape => this.close_card_editor(window, cx),
                 TextInputEvent::Changed => {
                     if let Some(ed) = &mut this.editor
@@ -1481,6 +1535,7 @@ impl BoardView {
             other => other,
         };
         self.clamp_selection(cx);
+        self.scroll_selected_card_into_view(cx);
         cx.notify();
     }
 
@@ -1498,6 +1553,35 @@ impl BoardView {
 
     // --- Keyboard Action Handlers ---
 
+    fn scroll_selected_card_into_view(&self, cx: &App) {
+        let Some(card_id) = self.selected_card_id else {
+            return;
+        };
+        let slot = self.selected_col;
+        if slot >= STANDARD_COLUMN_COUNT {
+            return;
+        }
+        let visible = self.visible_card_ids_in_col(slot, cx);
+        if let Some(pos) = visible.iter().position(|&id| id == card_id) {
+            self.col_scroll_handles[slot].scroll_to_item(pos);
+        }
+    }
+
+    fn scroll_active_tab_into_view(&self) {
+        self.tab_scroll_handle.scroll_to_item(self.active_tab_index);
+    }
+
+    fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+        self.active_tag_filter = None;
+        self.active_priority_filter = None;
+        self.clamp_selection(cx);
+        self.scroll_selected_card_into_view(cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     fn nav_horizontal(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.is_modal_blocking() {
             return;
@@ -1506,6 +1590,7 @@ impl BoardView {
             self.selected_col = next;
             let visible = self.visible_card_ids_in_col(next, cx);
             self.selected_card_id = visible.first().copied();
+            self.scroll_selected_card_into_view(cx);
             cx.notify();
         }
     }
@@ -1518,6 +1603,7 @@ impl BoardView {
         let next = step_visible_card(&visible, self.selected_card_id, delta);
         if next != self.selected_card_id {
             self.selected_card_id = next;
+            self.scroll_selected_card_into_view(cx);
             cx.notify();
         }
     }
@@ -1545,6 +1631,7 @@ impl BoardView {
         self.selected_col = dst_slot;
         self.selected_card_id = Some(card_id);
         self.clamp_selection(cx);
+        self.scroll_selected_card_into_view(cx);
         cx.notify();
     }
 
@@ -1571,6 +1658,7 @@ impl BoardView {
             doc.move_card(card_id, col_idx, Some(dst_idx), done_sync)
         });
         self.selected_card_id = Some(card_id);
+        self.scroll_selected_card_into_view(cx);
         cx.notify();
     }
 
@@ -1803,13 +1891,7 @@ impl BoardView {
             || self.active_tag_filter.is_some()
             || self.active_priority_filter.is_some()
         {
-            self.search_input
-                .update(cx, |inp, cx| inp.set_text_silent("", cx));
-            self.active_tag_filter = None;
-            self.active_priority_filter = None;
-            self.clamp_selection(cx);
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+            self.clear_all_filters(window, cx);
         }
     }
 
@@ -1976,20 +2058,20 @@ impl BoardView {
             .child(label.into())
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let total = self.doc.standard_total_cards();
         let done = self.doc.standard_done_cards();
-        let can_undo = self.history.can_undo();
-        let can_redo = self.history.can_redo();
-        let done_sync = self.settings.done_auto_check;
         let done_collapsed = self.settings.done_collapsed;
         let theme_label = self.settings.theme.label();
         let dialogs_disabled = self.is_dialog_open;
+        let labels = compute_tab_labels(&self.open_tabs);
+        let can_close = self.open_tabs.len() > 1;
+        let active_idx = self.active_tab_index;
 
         div()
             .w_full()
-            .h(px(42.0))
+            .h(px(40.0))
             .px(px(10.0))
             .flex()
             .items_center()
@@ -1999,10 +2081,12 @@ impl BoardView {
             .border_b_1()
             .border_color(t.border)
             .overflow_hidden()
+            // Left: Brand + horizontally scrollable project tabs + new tab (+)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -2010,14 +2094,167 @@ impl BoardView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(13.5))
+                            .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text_primary)
                             .child("BoardDesk"),
                     )
                     .child(
                         div()
+                            .w(px(1.0))
+                            .h(px(16.0))
                             .flex_shrink_0()
+                            .bg(t.border),
+                    )
+                    .child(
+                        div()
+                            .id("project-tab-strip")
+                            .h_full()
+                            .min_w_0()
+                            .flex_shrink(1.0)
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll_handle)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(labels.into_iter().enumerate().map(|(idx, raw_label)| {
+                                let is_active = idx == active_idx;
+                                let display = truncate_tab_label(&raw_label, 20);
+                                div()
+                                    .id(SharedString::from(format!("proj-tab-{idx}")))
+                                    .flex_shrink_0()
+                                    .h(px(26.0))
+                                    .pl(px(8.0))
+                                    .pr(if can_close { px(4.0) } else { px(8.0) })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(if is_active { t.accent } else { t.border })
+                                    .bg(if is_active { t.card_bg } else { t.bg })
+                                    .cursor(CursorStyle::PointingHand)
+                                    .when(!is_active, |el| {
+                                        el.hover(move |s| {
+                                            s.bg(t.card_hover).border_color(t.border_hover)
+                                        })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if this.open_tabs.len() > 1 {
+                                                this.close_tab(idx, window, cx);
+                                            }
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.switch_to_tab(idx, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(999.0))
+                                            .bg(if is_active { t.accent } else { t.border_subtle }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.5))
+                                            .font_weight(if is_active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active {
+                                                t.text_primary
+                                            } else {
+                                                t.text_muted
+                                            })
+                                            .child(display),
+                                    )
+                                    .when(can_close, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "proj-tab-close-{idx}"
+                                                )))
+                                                .flex_shrink_0()
+                                                .w(px(17.0))
+                                                .h(px(17.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.0))
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .cursor(CursorStyle::PointingHand)
+                                                .hover(move |s| {
+                                                    s.bg(t.danger_bg).text_color(t.danger)
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_tab(idx, window, cx);
+                                                }))
+                                                .child("×"),
+                                        )
+                                    })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-tab-add")
+                            .flex_shrink_0()
+                            .h(px(26.0))
+                            .w(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.card_bg)
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if dialogs_disabled {
+                                t.text_muted
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor(if dialogs_disabled {
+                                CursorStyle::Arrow
+                            } else {
+                                CursorStyle::PointingHand
+                            })
+                            .when(!dialogs_disabled, |el| {
+                                el.hover(move |s| {
+                                    s.bg(t.accent_soft)
+                                        .border_color(t.accent)
+                                        .text_color(t.accent)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_project_modal(window, cx);
+                            }))
+                            .child("+"),
+                    ),
+            )
+            // Right: progress badge + primary actions
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .mr(px(4.0))
                             .px(px(6.0))
                             .py(px(1.5))
                             .rounded(px(5.0))
@@ -2027,14 +2264,7 @@ impl BoardView {
                             .text_size(px(11.0))
                             .text_color(t.text_muted)
                             .child(format!("{done}/{total} ✓")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
+                    )
                     .child(
                         self.toolbar_button("btn-open", "Open", false, dialogs_disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2042,43 +2272,10 @@ impl BoardView {
                             })),
                     )
                     .child(
-                        self.toolbar_button("btn-new", "New", false, dialogs_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_project_modal(window, cx);
-                            })),
-                    )
-                    .child(
                         self.toolbar_button("btn-editor", "Editor", false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_in_external_editor(cx);
                             })),
-                    )
-                    .child(
-                        self.toolbar_button("btn-undo", "Undo", false, !can_undo)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.history.can_undo() {
-                                    this.undo(cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        self.toolbar_button("btn-redo", "Redo", false, !can_redo)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.history.can_redo() {
-                                    this.redo(cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        self.toolbar_button(
-                            "btn-done-sync",
-                            if done_sync { "Auto ✓" } else { "Auto ○" },
-                            done_sync,
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_done_auto_check(cx);
-                        })),
                     )
                     .child(
                         self.toolbar_button(
@@ -2104,158 +2301,6 @@ impl BoardView {
             )
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let labels = compute_tab_labels(&self.open_tabs);
-        let can_close = self.open_tabs.len() > 1;
-        let active_idx = self.active_tab_index;
-        let disabled = self.is_dialog_open;
-
-        div()
-            .w_full()
-            .h(px(34.0))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .bg(t.bar_bg)
-            .border_b_1()
-            .border_color(t.border)
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("project-tab-strip")
-                    .h_full()
-                    .min_w_0()
-                    .flex_shrink(1.0)
-                    .overflow_x_scroll()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .children(labels.into_iter().enumerate().map(|(idx, raw_label)| {
-                        let is_active = idx == active_idx;
-                        let display = truncate_tab_label(&raw_label, 22);
-                        div()
-                            .id(SharedString::from(format!("proj-tab-{idx}")))
-                            .flex_shrink_0()
-                            .h(px(25.0))
-                            .pl(px(9.0))
-                            .pr(if can_close { px(4.0) } else { px(9.0) })
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(if is_active { t.accent } else { t.border })
-                            .bg(if is_active { t.card_bg } else { t.bg })
-                            .cursor(CursorStyle::PointingHand)
-                            .when(!is_active, |el| {
-                                el.hover(move |s| {
-                                    s.bg(t.card_hover).border_color(t.border_hover)
-                                })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Middle,
-                                cx.listener(move |this, _, window, cx| {
-                                    if this.open_tabs.len() > 1 {
-                                        this.close_tab(idx, window, cx);
-                                    }
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch_to_tab(idx, window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(999.0))
-                                    .bg(if is_active { t.accent } else { t.border_subtle }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_size(px(11.5))
-                                    .font_weight(if is_active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        t.text_primary
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .child(display),
-                            )
-                            .when(can_close, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("proj-tab-close-{idx}")))
-                                        .flex_shrink_0()
-                                        .w(px(17.0))
-                                        .h(px(17.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.0))
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_muted)
-                                        .cursor(CursorStyle::PointingHand)
-                                        .hover(move |s| s.bg(t.danger_bg).text_color(t.danger))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_tab(idx, window, cx);
-                                        }))
-                                        .child("×"),
-                                )
-                            })
-                    })),
-            )
-            .child(
-                div()
-                    .id("btn-tab-add")
-                    .flex_shrink_0()
-                    .h(px(25.0))
-                    .w(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.card_bg)
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if disabled {
-                        t.text_muted
-                    } else {
-                        t.text_secondary
-                    })
-                    .cursor(if disabled {
-                        CursorStyle::Arrow
-                    } else {
-                        CursorStyle::PointingHand
-                    })
-                    .when(!disabled, |el| {
-                        el.hover(move |s| {
-                            s.bg(t.accent_soft)
-                                .border_color(t.accent)
-                                .text_color(t.accent)
-                        })
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_project_modal(window, cx);
-                    }))
-                    .child("+"),
-            )
-    }
-
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let all_tags = self.doc.standard_tags();
@@ -2271,24 +2316,26 @@ impl BoardView {
 
         div()
             .w_full()
-            .min_h(px(40.0))
+            .h(px(36.0))
             .px(px(12.0))
-            .py(px(6.0))
             .flex()
             .items_center()
             .gap(px(8.0))
             .bg(t.bg)
             .border_b_1()
             .border_color(t.border)
+            .overflow_hidden()
             .child(div().w(px(220.0)).flex_shrink_0().child(self.search_input.clone()))
             .child(
                 div()
+                    .id("filter-chip-strip")
                     .flex_1()
                     .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .flex_wrap()
                     .children(priorities.into_iter().map(|(prio, label, color, bg)| {
                         let active = self.active_priority_filter == Some(prio);
                         div()
@@ -2310,6 +2357,7 @@ impl BoardView {
                                     this.active_priority_filter = Some(prio);
                                 }
                                 this.clamp_selection(cx);
+                                this.scroll_selected_card_into_view(cx);
                                 cx.notify();
                             }))
                             .child(label)
@@ -2343,56 +2391,33 @@ impl BoardView {
                                     this.active_tag_filter = Some(tag_click.clone());
                                 }
                                 this.clamp_selection(cx);
+                                this.scroll_selected_card_into_view(cx);
                                 cx.notify();
                             }))
                             .child(format!("#{tag}"))
-                    }))
-                    .when(has_any_filter, |el| {
-                        el.child(
-                            div()
-                                .id("btn-clear-filters")
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .text_size(px(11.0))
-                                .text_color(t.text_muted)
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(move |s| s.text_color(t.text_primary).bg(t.card_bg))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.search_input
-                                        .update(cx, |i, cx| i.set_text_silent("", cx));
-                                    this.active_tag_filter = None;
-                                    this.active_priority_filter = None;
-                                    this.clamp_selection(cx);
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }))
-                                .child("Clear"),
-                        )
-                    }),
+                    })),
             )
-            .child(
-                div()
-                    .id("btn-help")
-                    .flex_shrink_0()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.card_bg)
-                    .text_size(px(11.5))
-                    .text_color(t.text_muted)
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_help(window, cx);
-                    }))
-                    .child("? Keys"),
-            )
+            .when(has_any_filter, |el| {
+                el.child(
+                    div()
+                        .id("btn-clear-filters")
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.card_bg)
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.text_color(t.text_primary).bg(t.card_hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_all_filters(window, cx);
+                        }))
+                        .child("Clear"),
+                )
+            })
     }
 
     fn render_conflict_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -2475,6 +2500,8 @@ impl BoardView {
         let title_str: SharedString = card.title.clone().into();
         let drag_title = title_str.clone();
         let drag_theme = t;
+        let card_group = SharedString::from(format!("card-grp-{card_id}"));
+        let can_advance = slot + 1 < STANDARD_COLUMN_COUNT;
 
         let first_note = card
             .raw_notes
@@ -2493,205 +2520,365 @@ impl BoardView {
         let due_str = card.due.clone();
         let priority = card.priority;
         let tags = card.tags.clone();
+        let urgency_color = card_urgency_level(checked, overdue, due_today, priority).map(|u| match u {
+            CardUrgency::High => t.danger,
+            CardUrgency::Med => t.warning,
+            CardUrgency::Low => t.success,
+        });
 
         let has_badges = priority.is_some() || due_str.is_some() || !tags.is_empty();
+        let base_bg = if is_selected { t.card_selected_bg } else { t.card_bg };
+        let base_border = if is_selected { t.accent } else { t.border };
 
+        // Thin drop wrapper gives a crisp 2px accent insertion line above the card without washing it out.
         div()
-            .id(SharedString::from(format!("card-{card_id}")))
+            .id(SharedString::from(format!("card-wrap-{card_id}")))
             .w_full()
             .min_w_0()
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .bg(t.card_bg)
-            .border_1()
-            .border_color(if is_selected { t.accent } else { t.border })
-            .rounded(px(8.0))
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |s| {
-                s.bg(t.card_hover)
-                    .border_color(if is_selected { t.accent } else { t.border_hover })
-            })
-            .on_drag(
-                DraggedCard {
-                    card_id,
-                    title: drag_title,
-                },
-                move |drag, _, _, cx| {
-                    cx.new(|_| DragGhost {
-                        title: drag.title.clone(),
-                        theme: drag_theme,
-                    })
-                },
-            )
-            .drag_over::<DraggedCard>(move |style, _, _, _| {
-                style.border_t_2().border_color(t.accent).bg(t.drop_highlight)
+            .pt(px(2.0))
+            .border_t_2()
+            .border_color(transparent_black())
+            .drag_over::<DraggedCard>(move |style, dragged, _, _| {
+                if dragged.card_id == card_id {
+                    style
+                } else {
+                    style.border_color(t.accent)
+                }
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
                 if dragged.card_id != card_id {
+                    this.inline_mode = InlineInputMode::None;
                     this.mutate_board(None, cx, |doc, done_sync| {
                         let dst_ci = doc.ensure_standard_column(slot);
                         doc.move_card(dragged.card_id, dst_ci, Some(card_idx_in_col), done_sync)
                     });
                     this.selected_col = slot;
                     this.selected_card_id = Some(dragged.card_id);
+                    this.clamp_selection(cx);
+                    this.scroll_selected_card_into_view(cx);
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                this.inline_mode = InlineInputMode::None;
-                this.selected_col = slot;
-                this.selected_card_id = Some(card_id);
-                if ev.click_count() >= 2 {
-                    this.open_card_editor(card_id, window, cx);
-                } else {
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }
-            }))
-            // Title row with checkbox
             .child(
                 div()
+                    .id(SharedString::from(format!("card-{card_id}")))
+                    .group(card_group.clone())
+                    .relative()
                     .w_full()
+                    .min_w_0()
                     .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("chk-{card_id}")))
-                            .flex_shrink_0()
-                            .mt(px(2.0))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if checked { t.success } else { t.border_subtle })
-                            .bg(if checked { t.success_bg } else { t.bg })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(t.success)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.selected_col = slot;
-                                this.selected_card_id = Some(card_id);
-                                this.mutate_board(None, cx, |doc, _| {
-                                    doc.toggle_card_checked(card_id)
-                                });
-                            }))
-                            .child(if checked { "✓" } else { "" }),
+                    .flex_row()
+                    .items_stretch()
+                    .overflow_hidden()
+                    .bg(base_bg)
+                    .border_1()
+                    .border_color(base_border)
+                    .rounded(px(8.0))
+                    .when(!t.is_dark, |el| el.shadow_xs())
+                    .when(checked && !is_selected, |el| el.opacity(0.62))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| {
+                        let s = s
+                            .bg(if is_selected { t.card_selected_bg } else { t.card_hover })
+                            .border_color(if is_selected { t.accent } else { t.border_hover });
+                        if checked && !is_selected {
+                            s.opacity(0.95)
+                        } else {
+                            s
+                        }
+                    })
+                    .on_drag(
+                        DraggedCard {
+                            card_id,
+                            title: drag_title,
+                        },
+                        move |drag, _, _, cx| {
+                            cx.new(|_| DragGhost {
+                                title: drag.title.clone(),
+                                theme: drag_theme,
+                            })
+                        },
                     )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        this.inline_mode = InlineInputMode::None;
+                        this.selected_col = slot;
+                        this.selected_card_id = Some(card_id);
+                        if ev.click_count() >= 2 {
+                            this.open_card_editor(card_id, window, cx);
+                        } else {
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }
+                    }))
+                    // Independent 3px left urgency bar (inset with pill ends so it never pokes past rounded card corners)
+                    .when_some(urgency_color, |el, color| {
+                        el.child(
+                            div()
+                                .w(px(3.0))
+                                .my(px(6.0))
+                                .ml(px(3.0))
+                                .flex_shrink_0()
+                                .rounded(px(999.0))
+                                .bg(color),
+                        )
+                    })
+                    // Card body
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.0))
-                            .line_height(px(18.0))
-                            .text_color(if checked { t.text_muted } else { t.text_primary })
-                            .when(checked, |el| el.line_through())
-                            .child(title_str),
+                            .py(px(10.0))
+                            .pr(px(10.0))
+                            .pl(if urgency_color.is_some() {
+                                px(7.0)
+                            } else {
+                                px(10.0)
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            // Title row with checkbox
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("chk-{card_id}")))
+                                            .flex_shrink_0()
+                                            .mt(px(2.0))
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if checked {
+                                                t.success
+                                            } else {
+                                                t.border_subtle
+                                            })
+                                            .bg(if checked { t.success_bg } else { t.bg })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.success)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.selected_col = slot;
+                                                this.selected_card_id = Some(card_id);
+                                                this.mutate_board(None, cx, |doc, _| {
+                                                    doc.toggle_card_checked(card_id)
+                                                });
+                                            }))
+                                            .child(if checked { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(13.0))
+                                            .line_height(px(18.0))
+                                            .text_color(if checked {
+                                                t.text_muted
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .when(checked, |el| el.line_through())
+                                            .child(title_str),
+                                    ),
+                            )
+                            // Optional detail note preview
+                            .when_some(first_note, |el, preview| {
+                                let suffix = if note_lines_count > 1 {
+                                    format!(" (+{} lines)", note_lines_count - 1)
+                                } else {
+                                    String::new()
+                                };
+                                el.child(
+                                    div()
+                                        .pl(px(24.0))
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .line_height(px(15.0))
+                                        .text_color(t.text_muted)
+                                        .overflow_hidden()
+                                        .child(format!("{preview}{suffix}")),
+                                )
+                            })
+                            // Metadata badges (priority, due date, tags)
+                            .when(has_badges, |el| {
+                                el.child(
+                                    div()
+                                        .pl(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(4.0))
+                                        .when_some(priority, |row, p| {
+                                            let (fg, bg) = match p {
+                                                Priority::High => (t.danger, t.danger_bg),
+                                                Priority::Med => (t.warning, t.warning_bg),
+                                                Priority::Low => (t.success, t.success_bg),
+                                            };
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(bg)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child(p.token()),
+                                            )
+                                        })
+                                        .when_some(due_str, |row, d| {
+                                            let (fg, bg, prefix) = if overdue {
+                                                (t.danger, t.danger_bg, "Overdue ")
+                                            } else if due_today {
+                                                (t.warning, t.warning_bg, "Today ")
+                                            } else {
+                                                (t.text_secondary, t.card_elevated, "")
+                                            };
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(bg)
+                                                    .text_size(px(10.5))
+                                                    .text_color(fg)
+                                                    .child(format!("{prefix}{d}")),
+                                            )
+                                        })
+                                        .children(tags.into_iter().map(|tag| {
+                                            let tag_click = tag.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ctag-{card_id}-{tag}"
+                                                )))
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(t.tag_bg)
+                                                .text_size(px(10.5))
+                                                .text_color(t.tag_text)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this
+                                                        .active_tag_filter
+                                                        .as_deref()
+                                                        .is_some_and(|a| {
+                                                            a.eq_ignore_ascii_case(&tag_click)
+                                                        })
+                                                    {
+                                                        this.active_tag_filter = None;
+                                                    } else {
+                                                        this.active_tag_filter =
+                                                            Some(tag_click.clone());
+                                                    }
+                                                    this.clamp_selection(cx);
+                                                    this.scroll_selected_card_into_view(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(format!("#{tag}"))
+                                        })),
+                                )
+                            }),
+                    )
+                    // Floating quick actions on hover only (avoids covering title during keyboard navigation)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(t.card_elevated)
+                            .border_1()
+                            .border_color(t.border)
+                            .shadow_xs()
+                            .opacity(0.0)
+                            .group_hover(card_group, |s| s.opacity(1.0))
+                            .when(can_advance, |el| {
+                                let dst_slot = slot + 1;
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("qact-next-{card_id}")))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_secondary)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| {
+                                            s.bg(t.accent_soft).text_color(t.accent)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.is_modal_blocking() {
+                                                return;
+                                            }
+                                            this.inline_mode = InlineInputMode::None;
+                                            this.mutate_board(None, cx, |doc, done_sync| {
+                                                let dst_ci = doc.ensure_standard_column(dst_slot);
+                                                doc.move_card(card_id, dst_ci, None, done_sync)
+                                            });
+                                            this.selected_col = dst_slot;
+                                            this.selected_card_id = Some(card_id);
+                                            this.clamp_selection(cx);
+                                            this.scroll_selected_card_into_view(cx);
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("→"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("qact-edit-{card_id}")))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.accent_soft).text_color(t.accent))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_card_editor(card_id, window, cx);
+                                    }))
+                                    .child("✎"),
+                            ),
                     ),
             )
-            // Optional detail note preview
-            .when_some(first_note, |el, preview| {
-                let suffix = if note_lines_count > 1 {
-                    format!(" (+{} lines)", note_lines_count - 1)
-                } else {
-                    String::new()
-                };
-                el.child(
-                    div()
-                        .pl(px(24.0))
-                        .min_w_0()
-                        .text_size(px(11.5))
-                        .line_height(px(15.0))
-                        .text_color(t.text_muted)
-                        .overflow_hidden()
-                        .child(format!("{preview}{suffix}")),
-                )
-            })
-            // Metadata badges (priority, due date, tags)
-            .when(has_badges, |el| {
-                el.child(
-                    div()
-                        .pl(px(24.0))
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .when_some(priority, |row, p| {
-                            let (fg, bg) = match p {
-                                Priority::High => (t.danger, t.danger_bg),
-                                Priority::Med => (t.warning, t.warning_bg),
-                                Priority::Low => (t.success, t.success_bg),
-                            };
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(bg)
-                                    .text_size(px(10.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(p.token()),
-                            )
-                        })
-                        .when_some(due_str, |row, d| {
-                            let (fg, bg, prefix) = if overdue {
-                                (t.danger, t.danger_bg, "Overdue ")
-                            } else if due_today {
-                                (t.warning, t.warning_bg, "Today ")
-                            } else {
-                                (t.text_secondary, t.card_elevated, "")
-                            };
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(bg)
-                                    .text_size(px(10.5))
-                                    .text_color(fg)
-                                    .child(format!("{prefix}{d}")),
-                            )
-                        })
-                        .children(tags.into_iter().map(|tag| {
-                            let tag_click = tag.clone();
-                            div()
-                                .id(SharedString::from(format!("ctag-{card_id}-{tag}")))
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(t.tag_bg)
-                                .text_size(px(10.5))
-                                .text_color(t.tag_text)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if this
-                                        .active_tag_filter
-                                        .as_deref()
-                                        .is_some_and(|a| a.eq_ignore_ascii_case(&tag_click))
-                                    {
-                                        this.active_tag_filter = None;
-                                    } else {
-                                        this.active_tag_filter = Some(tag_click.clone());
-                                    }
-                                    this.clamp_selection(cx);
-                                    cx.notify();
-                                }))
-                                .child(format!("#{tag}"))
-                        })),
-                )
-            })
     }
 
     fn render_column(
@@ -2710,6 +2897,13 @@ impl BoardView {
         let is_done_col = slot == 2;
         let is_selected_col = self.selected_col == slot;
         let total_in_col = col_opt.map_or(0, |c| c.card_count());
+        let col_border = if is_selected_col {
+            t.border_hover
+        } else if t.is_dark {
+            transparent_black()
+        } else {
+            t.border
+        };
 
         // Collapsed Done rail (Todo & Doing automatically expand to fill the remaining width)
         if is_done_col && self.settings.done_collapsed {
@@ -2725,11 +2919,7 @@ impl BoardView {
                 .gap(px(8.0))
                 .bg(t.column_bg)
                 .border_1()
-                .border_color(if is_selected_col {
-                    t.border_hover
-                } else {
-                    t.border
-                })
+                .border_color(col_border)
                 .rounded(px(10.0))
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.border_color(t.accent))
@@ -2737,6 +2927,7 @@ impl BoardView {
                     style.border_color(t.accent).bg(t.drop_highlight)
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
+                    this.inline_mode = InlineInputMode::None;
                     this.mutate_board(None, cx, |doc, done_sync| {
                         let dst_ci = doc.ensure_standard_column(slot);
                         doc.move_card(dragged.card_id, dst_ci, None, done_sync)
@@ -2807,11 +2998,7 @@ impl BoardView {
             .flex_col()
             .bg(t.column_bg)
             .border_1()
-            .border_color(if is_selected_col {
-                t.border_hover
-            } else {
-                t.border
-            })
+            .border_color(col_border)
             .rounded(px(10.0))
             .overflow_hidden()
             // Column header
@@ -2839,6 +3026,7 @@ impl BoardView {
                                 this.selected_col = slot;
                                 this.selected_card_id =
                                     this.visible_card_ids_in_col(slot, cx).first().copied();
+                                this.scroll_selected_card_into_view(cx);
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
@@ -2904,12 +3092,14 @@ impl BoardView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.col_scroll_handles[slot])
                     .p(px(8.0))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(4.0))
                     .drag_over::<DraggedCard>(move |style, _, _, _| style.bg(t.drop_highlight))
                     .on_drop(cx.listener(move |this, dragged: &DraggedCard, _, cx| {
+                        this.inline_mode = InlineInputMode::None;
                         this.mutate_board(None, cx, |doc, done_sync| {
                             let dst_ci = doc.ensure_standard_column(slot);
                             doc.move_card(dragged.card_id, dst_ci, None, done_sync)
@@ -2917,6 +3107,7 @@ impl BoardView {
                         this.selected_col = slot;
                         this.selected_card_id = Some(dragged.card_id);
                         this.clamp_selection(cx);
+                        this.scroll_selected_card_into_view(cx);
                         cx.notify();
                     }))
                     .children(cards_rendered)
@@ -2934,6 +3125,48 @@ impl BoardView {
                                 .text_size(px(11.5))
                                 .text_color(t.text_muted)
                                 .child("Drop card here"),
+                        )
+                    })
+                    .when(total_in_col > 0 && shown_count == 0, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .py(px(18.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_muted)
+                                        .child("No matching cards"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("col-clear-flt-{slot}")))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(px(11.0))
+                                        .text_color(t.accent)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| {
+                                            s.bg(t.accent_soft).border_color(t.accent)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_all_filters(window, cx);
+                                        }))
+                                        .child("Clear filters"),
+                                ),
                         )
                     }),
             )
@@ -2954,36 +3187,53 @@ impl BoardView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("add-ok-{slot}")))
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(t.accent)
-                                            .text_size(px(11.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(t.accent_text)
-                                            .cursor(CursorStyle::PointingHand)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.commit_inline_input(window, cx);
-                                            }))
-                                            .child("Add (Enter)"),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "add-ok-{slot}"
+                                                    )))
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.accent)
+                                                    .text_size(px(11.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent_text)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.commit_inline_input(window, cx);
+                                                    }))
+                                                    .child("Add"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "add-cancel-{slot}"
+                                                    )))
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.text_muted)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.cancel_inline_input(window, cx);
+                                                    }))
+                                                    .child("Cancel"),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("add-cancel-{slot}")))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .text_size(px(11.5))
+                                            .text_size(px(10.0))
                                             .text_color(t.text_muted)
-                                            .cursor(CursorStyle::PointingHand)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.cancel_inline_input(window, cx);
-                                            }))
-                                            .child("Cancel"),
+                                            .child("Shift+Enter: next"),
                                     ),
                             )
                             .into_any_element()
@@ -3152,6 +3402,21 @@ impl BoardView {
                         ),
                 ),
         )
+    }
+
+    fn kbd_hint(&self, key: &'static str) -> impl IntoElement + use<> {
+        let t = self.theme;
+        div()
+            .flex_shrink_0()
+            .px(px(4.5))
+            .py(px(0.5))
+            .rounded(px(3.5))
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.border)
+            .text_size(px(9.5))
+            .text_color(t.text_muted)
+            .child(key)
     }
 
     fn render_card_drawer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -3363,6 +3628,9 @@ impl BoardView {
                                             t.border_subtle
                                         })
                                         .bg(if checked { t.success_bg } else { t.card_bg })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .text_size(px(12.0))
                                         .text_color(if checked {
                                             t.success
@@ -3373,11 +3641,8 @@ impl BoardView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_drawer_done(cx);
                                         }))
-                                        .child(if checked {
-                                            "✓ Completed (Alt+D)"
-                                        } else {
-                                            "○ Open (Alt+D)"
-                                        }),
+                                        .child(if checked { "✓ Completed" } else { "○ Open" })
+                                        .child(self.kbd_hint("Alt+D")),
                                 )
                                 .child(
                                     div()
@@ -3447,9 +3712,16 @@ impl BoardView {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_muted)
-                                        .child("Priority (Alt+0 / 1 / 2 / 3)"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(t.text_muted)
+                                                .child("Priority"),
+                                        )
+                                        .child(self.kbd_hint("Alt+0..3")),
                                 )
                                 .child(div().flex().items_center().gap(px(6.0)).children(
                                     prio_options.into_iter().map(|(opt, label)| {
@@ -3520,36 +3792,44 @@ impl BoardView {
                                                         .id("btn-due-today")
                                                         .flex_shrink_0()
                                                         .px(px(6.0))
-                                                        .py(px(1.0))
+                                                        .py(px(1.5))
                                                         .rounded(px(4.0))
                                                         .bg(t.card_bg)
                                                         .border_1()
                                                         .border_color(t.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
                                                         .text_size(px(10.5))
                                                         .text_color(t.text_secondary)
                                                         .cursor(CursorStyle::PointingHand)
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.set_drawer_due_today(cx);
                                                         }))
-                                                        .child("Today (Alt+T)"),
+                                                        .child("Today")
+                                                        .child(self.kbd_hint("Alt+T")),
                                                 )
                                                 .child(
                                                     div()
                                                         .id("btn-due-clear")
                                                         .flex_shrink_0()
                                                         .px(px(6.0))
-                                                        .py(px(1.0))
+                                                        .py(px(1.5))
                                                         .rounded(px(4.0))
                                                         .bg(t.card_bg)
                                                         .border_1()
                                                         .border_color(t.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
                                                         .text_size(px(10.5))
                                                         .text_color(t.text_muted)
                                                         .cursor(CursorStyle::PointingHand)
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.clear_drawer_due(cx);
                                                         }))
-                                                        .child("Clear (Alt+Shift+T)"),
+                                                        .child("Clear")
+                                                        .child(self.kbd_hint("Alt+Shift+T")),
                                                 ),
                                         ),
                                 )
@@ -3564,9 +3844,16 @@ impl BoardView {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_muted)
-                                        .child("Detail Notes (Tab: cycle · Ctrl+Enter: save)"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(t.text_muted)
+                                                .child("Detail Notes"),
+                                        )
+                                        .child(self.kbd_hint("Ctrl+Enter")),
                                 )
                                 .child(ed.notes_area.clone()),
                         )
@@ -3605,13 +3892,17 @@ impl BoardView {
                                         .bg(t.danger_bg)
                                         .border_1()
                                         .border_color(t.danger)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .text_size(px(12.0))
                                         .text_color(t.danger)
                                         .cursor(CursorStyle::PointingHand)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.delete_card_from_editor(window, cx);
                                         }))
-                                        .child("Delete (Ctrl+Del)"),
+                                        .child("Delete")
+                                        .child(self.kbd_hint("Ctrl+Del")),
                                 )
                                 .child(
                                     div()
@@ -3643,6 +3934,9 @@ impl BoardView {
                                                 .py(px(6.0))
                                                 .rounded(px(6.0))
                                                 .bg(t.accent)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
                                                 .text_size(px(12.0))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(t.accent_text)
@@ -3651,7 +3945,18 @@ impl BoardView {
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.save_card_editor(window, cx);
                                                 }))
-                                                .child("Save (Ctrl+Enter)"),
+                                                .child("Save")
+                                                .child(
+                                                    div()
+                                                        .px(px(4.5))
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.5))
+                                                        .bg(t.accent_hover)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui::FontWeight::NORMAL)
+                                                        .text_color(t.accent_text)
+                                                        .child("Ctrl+Enter"),
+                                                ),
                                         ),
                                 ),
                         ),
@@ -3722,6 +4027,7 @@ impl BoardView {
         ];
         let board_cards = [
             ("n", "New card in column"),
+            ("Shift+Enter (add)", "Add card & keep adding"),
             ("Enter / e", "Edit selected card"),
             ("Space", "Toggle Done [ ] / [x]"),
             ("d / Delete", "Delete card (Ctrl+Z undo)"),
@@ -3875,6 +4181,10 @@ impl BoardView {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let modal_blocking = self.is_modal_blocking();
+        let can_undo = !modal_blocking && self.history.can_undo();
+        let can_redo = !modal_blocking && self.history.can_redo();
+        let done_sync = self.settings.done_auto_check;
         let display_path = std::env::var_os("USERPROFILE")
             .and_then(|home| {
                 self.board_path
@@ -3901,7 +4211,7 @@ impl BoardView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .bg(t.bar_bg)
             .border_t_1()
             .border_color(t.border)
@@ -3919,17 +4229,90 @@ impl BoardView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(6.0))
                     .flex_shrink_0()
                     .when_some(self.status_toast.clone(), |el, toast| {
                         el.child(
                             div()
                                 .flex_shrink_0()
+                                .mr(px(4.0))
                                 .text_color(t.accent)
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(toast),
                         )
                     })
+                    .child(
+                        div()
+                            .id("btn-undo")
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_color(if can_undo {
+                                t.text_secondary
+                            } else {
+                                t.border_subtle
+                            })
+                            .cursor(if can_undo {
+                                CursorStyle::PointingHand
+                            } else {
+                                CursorStyle::Arrow
+                            })
+                            .when(can_undo, |el| {
+                                el.hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_modal_blocking() && this.history.can_undo() {
+                                    this.undo(cx);
+                                }
+                            }))
+                            .child("Undo"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-redo")
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_color(if can_redo {
+                                t.text_secondary
+                            } else {
+                                t.border_subtle
+                            })
+                            .cursor(if can_redo {
+                                CursorStyle::PointingHand
+                            } else {
+                                CursorStyle::Arrow
+                            })
+                            .when(can_redo, |el| {
+                                el.hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_modal_blocking() && this.history.can_redo() {
+                                    this.redo(cx);
+                                }
+                            }))
+                            .child("Redo"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-done-sync")
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if done_sync { t.accent_soft } else { transparent_black() })
+                            .text_color(if done_sync { t.accent } else { t.text_muted })
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_modal_blocking() {
+                                    this.toggle_done_auto_check(cx);
+                                }
+                            }))
+                            .child(if done_sync { "Auto ✓" } else { "Auto ○" }),
+                    )
                     .child(
                         div()
                             .id("btn-status-help")
@@ -4011,8 +4394,7 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_toggle_help))
-            .child(self.render_toolbar(cx))
-            .child(self.render_tab_bar(cx))
+            .child(self.render_header(cx))
             .child(self.render_filter_bar(cx))
             .children(self.render_conflict_banner(cx))
             // Clean 3-column equal-width Kanban canvas (zero horizontal clipping/scrollbar)
@@ -4036,10 +4418,48 @@ impl Render for BoardView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardUrgency {
+    High,
+    Med,
+    Low,
+}
+
+fn card_urgency_level(
+    checked: bool,
+    overdue: bool,
+    due_today: bool,
+    priority: Option<Priority>,
+) -> Option<CardUrgency> {
+    if checked {
+        return None;
+    }
+    if overdue || priority == Some(Priority::High) {
+        Some(CardUrgency::High)
+    } else if due_today || priority == Some(Priority::Med) {
+        Some(CardUrgency::Med)
+    } else if priority == Some(Priority::Low) {
+        Some(CardUrgency::Low)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::Keystroke;
+
+    #[test]
+    fn card_urgency_level_prioritizes_overdue_and_hides_checked() {
+        assert_eq!(card_urgency_level(true, true, true, Some(Priority::High)), None);
+        assert_eq!(card_urgency_level(false, true, false, None), Some(CardUrgency::High));
+        assert_eq!(card_urgency_level(false, false, false, Some(Priority::High)), Some(CardUrgency::High));
+        assert_eq!(card_urgency_level(false, false, true, None), Some(CardUrgency::Med));
+        assert_eq!(card_urgency_level(false, false, false, Some(Priority::Med)), Some(CardUrgency::Med));
+        assert_eq!(card_urgency_level(false, false, false, Some(Priority::Low)), Some(CardUrgency::Low));
+        assert_eq!(card_urgency_level(false, false, false, None), None);
+    }
 
     #[test]
     fn step_column_index_clamps_and_rejects_noops() {
@@ -4134,7 +4554,7 @@ mod tests {
             "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5",
             "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
             "ctrl-e", "ctrl-f", "ctrl-t", "escape",
-            "tab", "shift-tab", "ctrl-enter",
+            "tab", "shift-tab", "ctrl-enter", "shift-enter",
             "alt-0", "alt-1", "alt-2", "alt-3",
             "alt-d", "alt-t", "alt-shift-t", "ctrl-delete",
         ];

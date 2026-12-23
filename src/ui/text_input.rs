@@ -27,6 +27,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        SubmitContinue,
         Escape,
     ]
 );
@@ -46,6 +47,7 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, Some("BdTextInput")),
         KeyBinding::new("ctrl-x", Cut, Some("BdTextInput")),
         KeyBinding::new("enter", Submit, Some("BdTextInput")),
+        KeyBinding::new("shift-enter", SubmitContinue, Some("BdTextInput")),
         KeyBinding::new("escape", Escape, Some("BdTextInput")),
     ]);
 }
@@ -53,6 +55,7 @@ pub fn register_key_bindings(cx: &mut App) {
 #[derive(Debug, Clone)]
 pub enum TextInputEvent {
     Submit,
+    SubmitContinue,
     Escape,
     Changed,
 }
@@ -328,6 +331,13 @@ impl TextInput {
             return;
         }
         cx.emit(TextInputEvent::Submit);
+    }
+
+    fn submit_continue(&mut self, _: &SubmitContinue, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
+        cx.emit(TextInputEvent::SubmitContinue);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
@@ -753,6 +763,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::submit_continue))
             .on_action(cx.listener(Self::escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
