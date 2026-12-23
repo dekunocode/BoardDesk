@@ -19,26 +19,32 @@ Each project tab maps directly to a local `.md` file, so you can manage tasks al
 
 ## Key Features
 
-### 1. Equal-Width 3-Column Layout (Todo / Doing / Done)
-- `Todo`, `Doing`, and `Done` automatically fit the window width equally so you can see the whole board without horizontal scrolling.
-- Press `x` (or use the header control) to toggle **Hide Done**; when collapsed, `Todo` and `Doing` expand to fill the full width.
+### 1. Unified Single-Row Header, Fixed Filter Bar & Equal-Width 3-Column Layout
+- **Unified header & scrollable tabs**: Brand title, project tabs, and primary actions live in a single compact header row with horizontal tab scrolling when many projects are open (`Undo` / `Redo` / `Auto ✓` are neatly tucked into the footer).
+- **Single-row fixed filter bar**: Search input, priority pills, and tag chips stay on one fixed row (horizontally scrollable) so growing tag lists never push the board downward.
+- **Equal-width 3-column fit**: `Todo`, `Doing`, and `Done` automatically fit the window width equally, and `x` (or the header control) toggles **Hide Done** to expand `Todo` and `Doing`.
 
-### 2. Multi-Project Markdown Tab Bar
+### 2. Clear Card Visual Hierarchy & Smooth DnD
+- **Urgency bar & Done tone-down**: Left-edge urgency/priority bars and toned-down Done cards make high-priority and due items immediately scannable.
+- **Hover-only quick actions**: Card edit/delete quick actions appear only on hover, keeping the board visually calm and uncluttered.
+- **2px DnD insertion line**: Drag-and-drop reordering and cross-column moves render a crisp 2px insertion indicator at the exact drop target.
+
+### 3. Multi-Project Markdown Tabs
 - **1 tab = 1 `.md` file** for fast switching across multiple boards.
 - New tabs are created under `%USERPROFILE%\Documents\BoardDesk\<name>.md`, and existing `.md` files can be opened directly in tabs (or focused if already open).
 - Supports `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle), `Ctrl+1`..`Ctrl+9` (direct jump), `Ctrl+N` (new), `Ctrl+O` (open), and `Ctrl+W` (close tab without deleting the file).
 
-### 3. Lossless Round-Trip Markdown Engine & Live Watcher
+### 4. Lossless Round-Trip Markdown Engine & Live Watcher
 - **Preserves existing structure**: Keeps YAML frontmatter, H1 titles, HTML comments, code fences, extra `##` sections, UTF-8 BOM, line endings (`CRLF` / `LF`), and trailing newlines untouched when saving.
 - **OneDrive-safe atomic saves**: Writes to a temporary file in the same directory, calls `sync_all()`, and renames into place with retry/backoff to survive brief locks from OneDrive or Windows Defender.
 - **Live file watcher & conflict banner**: Watches the parent directory to reliably catch external edits (including atomic rename saves) and auto-reloads safely. If the file changes on disk while you have conflicting edits, a **conflict banner (Reload / Overwrite)** prevents accidental data loss.
 
-### 4. 100% Keyboard-Driven UX
-- **Vim-like board navigation**: Move with `h / j / k / l` or arrow keys, move/reorder cards with `Shift` or `Alt`, quick-add with `n`, toggle checkboxes with `Space`, and delete with `d` / `Delete` (undo/redo via `Ctrl+Z` / `Ctrl+Y`).
+### 5. 100% Keyboard-Driven UX & Auto-Scroll Tracking
+- **Vim-like board navigation**: Move with `h / j / k / l` or arrow keys (with automatic scroll-into-view tracking), move/reorder cards with `Shift` or `Alt`, quick-add with `n` (`Shift+Enter` for continuous card creation), toggle checkboxes with `Space`, and delete with `d` / `Delete` (undo/redo via `Ctrl+Z` / `Ctrl+Y`).
 - **Edit Card drawer**: Press `Enter` / `e` (or double-click) to open, then cycle through all 4 fields (**Title → Tags → Due Date → Detail Notes**) with `Tab` / `Shift+Tab`. Also supports `Alt+0..3` (priority), `Alt+D` (Done toggle), `Alt+T` / `Alt+Shift+T` (Today / clear due date), and `Alt+←` / `Alt+→` (move column).
 - **Shortcut help modal**: Press `?` or `F1` anytime to view all keyboard shortcuts.
 
-### 5. Dark / Light Themes & Single Executable
+### 6. Dark / Light Themes & Single Executable
 - Toggle **Dark / Light themes** instantly with `Ctrl+T` or the UI. Open tabs, theme, and preferences are automatically persisted to `%APPDATA%\BoardDesk\settings.json`.
 - Ships as a standalone **Windows x64 single executable (`boarddesk.exe`)** with no installer required, plus external editor launch (`Ctrl+E`).
 
@@ -82,10 +88,10 @@ Download `boarddesk.exe` from [Releases](https://github.com/dekunocode/BoardDesk
 ### Board
 | Key | Action |
 | --- | --- |
-| `h / j / k / l` / Arrow keys | Navigate columns & cards |
+| `h / j / k / l` / Arrow keys | Navigate columns & cards (with auto-scroll tracking) |
 | `Shift + H / L` / `Shift + ← / →` / `Alt + ← / →` | Move card across columns (with optional Done auto-check sync) |
 | `Shift + J / K` / `Shift + ↑ / ↓` / `Alt + ↑ / ↓` | Reorder card within a column |
-| `n` | Quick-add card in current column |
+| `n` | Quick-add card in current column (`Enter` to add & close, `Shift+Enter` to keep adding) |
 | `Enter` / `e` / double-click | Open Edit Card drawer |
 | `Space` | Toggle checkbox `[ ]` / `[x]` |
 | `d` / `Delete` | Delete selected card (undoable) |
