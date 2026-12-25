@@ -32,6 +32,8 @@ pub struct AppSettings {
     pub done_auto_check: bool,
     pub done_collapsed: bool,
     pub window_bounds: Option<StoredWindowBounds>,
+    pub auto_check_updates: bool,
+    pub last_update_check_epoch: u64,
 }
 
 impl Default for AppSettings {
@@ -44,6 +46,8 @@ impl Default for AppSettings {
             done_auto_check: true,
             done_collapsed: false,
             window_bounds: None,
+            auto_check_updates: true,
+            last_update_check_epoch: 0,
         }
     }
 }
@@ -452,11 +456,13 @@ mod tests {
                 height: 700.0,
                 maximized: false,
             }),
+            auto_check_updates: false,
+            last_update_check_epoch: 1_750_000_000,
         };
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings_from(&path), s);
 
-        // Backward compatibility with legacy `last_file` field and missing `open_tabs`.
+        // Backward compatibility with legacy `last_file` field and missing `open_tabs` / update fields.
         let legacy_json = r#"{"last_file":"C:\\tmp\\legacy.md","theme":"light"}"#;
         fs::write(&path, legacy_json).unwrap();
         let loaded = load_settings_from(&path);
@@ -464,6 +470,8 @@ mod tests {
         assert!(loaded.open_tabs.is_empty());
         assert_eq!(loaded.active_tab_index, 0);
         assert_eq!(loaded.theme, ThemeMode::Light);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.last_update_check_epoch, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

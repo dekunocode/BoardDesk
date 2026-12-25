@@ -23,6 +23,7 @@ use crate::settings::{
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
+use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::watcher::{BoardWatcher, ExternalChangeAction, classify_disk_change};
 use crate::win32::{HwndHandle, extract_hwnd, open_in_default_editor};
 
@@ -338,6 +339,18 @@ enum InlineInputMode {
     },
 }
 
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Installing,
+    Error(String),
+}
+
 pub struct BoardView {
     focus_handle: FocusHandle,
     main_hwnd: Option<HwndHandle>,
@@ -369,6 +382,12 @@ pub struct BoardView {
     inline_mode: InlineInputMode,
     show_help: bool,
     is_dialog_open: bool,
+
+    // Self-updater
+    update_available: Option<UpdateInfo>,
+    update_modal_open: bool,
+    update_busy: bool,
+    update_state: UpdateUiState,
 
     // Watcher & conflict guard
     _watcher: Option<BoardWatcher>,
@@ -474,6 +493,10 @@ impl BoardView {
             inline_mode: InlineInputMode::None,
             show_help: false,
             is_dialog_open: false,
+            update_available: None,
+            update_modal_open: false,
+            update_busy: false,
+            update_state: UpdateUiState::Idle,
             _watcher: None,
             _watcher_task: None,
             watcher_active: false,
@@ -484,6 +507,13 @@ impl BoardView {
 
         view.scroll_active_tab_into_view();
         view.start_watcher(cx);
+        if updater::should_auto_check(
+            view.settings.auto_check_updates,
+            view.settings.last_update_check_epoch,
+            updater::current_epoch_secs(),
+        ) {
+            view.start_update_check(false, cx);
+        }
         window.focus(&focus_handle, cx);
         view
     }
@@ -511,6 +541,247 @@ impl BoardView {
             || self.editor.is_some()
             || self.show_help
             || self.new_project_modal.is_some()
+            || self.update_modal_open
+    }
+
+    fn is_update_in_progress(&self) -> bool {
+        matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying
+                | UpdateUiState::Installing
+        )
+    }
+
+    fn open_update_modal(
+        &mut self,
+        trigger_check: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_dialog_open || self.new_project_modal.is_some() {
+            return;
+        }
+        if !self.prepare_leave_active_tab(window, cx) {
+            return;
+        }
+        self.show_help = false;
+        self.update_modal_open = true;
+        if self.update_busy {
+            if matches!(self.update_state, UpdateUiState::Idle) {
+                self.update_state = UpdateUiState::Checking;
+            }
+        } else if trigger_check {
+            self.start_update_check(true, cx);
+        } else if let Some(info) = self.update_available.clone() {
+            self.update_state = UpdateUiState::Available(info);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_update_in_progress() {
+            return;
+        }
+        self.update_modal_open = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_check_updates = !self.settings.auto_check_updates;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn open_update_fallback_page(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = updater::open_fallback_url() {
+            self.show_toast(err, cx);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.update_state = UpdateUiState::Checking;
+            cx.notify();
+        }
+
+        let (tx, rx) = async_channel::bounded::<Result<CheckOutcome, String>>(1);
+        let spawn_res = std::thread::Builder::new()
+            .name("boarddesk-updater-check".into())
+            .spawn(move || {
+                let res = updater::check_latest_release();
+                let _ = tx.send_blocking(res);
+            });
+        if let Err(err) = spawn_res {
+            self.update_busy = false;
+            if manual {
+                self.update_state =
+                    UpdateUiState::Error(format!("更新確認スレッドの起動に失敗しました: {err}"));
+                cx.notify();
+            }
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("更新確認が中断されました".into()));
+            let _ = this.update(cx, |view, cx| {
+                view.update_busy = false;
+                match result {
+                    Ok(CheckOutcome::UpdateAvailable(info)) => {
+                        view.settings.last_update_check_epoch = updater::current_epoch_secs();
+                        save_settings(&view.settings);
+                        view.update_available = Some(info.clone());
+                        if manual || view.update_modal_open {
+                            view.update_state = UpdateUiState::Available(info);
+                        }
+                        cx.notify();
+                    }
+                    Ok(CheckOutcome::UpToDate) => {
+                        view.settings.last_update_check_epoch = updater::current_epoch_secs();
+                        save_settings(&view.settings);
+                        view.update_available = None;
+                        if manual || view.update_modal_open {
+                            view.update_state = UpdateUiState::UpToDate;
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if manual || view.update_modal_open {
+                            view.update_state = UpdateUiState::Error(err);
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        if !info.can_self_update() {
+            self.update_state = UpdateUiState::Error(
+                "このリリースには自動更新用アセットまたは SHA256SUMS.txt が含まれていません。公式ページから手動でダウンロードしてください。"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if !self.prepare_leave_active_tab(window, cx) {
+            return;
+        }
+
+        self.update_busy = true;
+        self.update_state = UpdateUiState::Downloading {
+            downloaded: 0,
+            total: info.asset_size,
+        };
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded::<UpdateProgress>();
+        let spawn_res = std::thread::Builder::new()
+            .name("boarddesk-updater-dl".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                match updater::download_and_verify_update(&info, |p| {
+                    let _ = tx_prog.send_blocking(p);
+                }) {
+                    Ok(verified) => {
+                        let _ = tx.send_blocking(UpdateProgress::Ready(verified));
+                    }
+                    Err(err) => {
+                        let _ = tx.send_blocking(UpdateProgress::Failed(err));
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.update_busy = false;
+            self.update_state =
+                UpdateUiState::Error(format!("更新スレッドの起動に失敗しました: {err}"));
+            cx.notify();
+            return;
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut finished = false;
+            while let Ok(progress) = rx.recv().await {
+                match progress {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_state = UpdateUiState::Downloading { downloaded, total };
+                            cx.notify();
+                        });
+                    }
+                    UpdateProgress::Verifying => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_state = UpdateUiState::Verifying;
+                            cx.notify();
+                        });
+                    }
+                    UpdateProgress::Failed(err) => {
+                        finished = true;
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_busy = false;
+                            view.update_state = UpdateUiState::Error(err);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    UpdateProgress::Ready(verified) => {
+                        finished = true;
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.update_state = UpdateUiState::Installing;
+                            let bounds = crate::capture_window_bounds(window);
+                            view.shutdown_and_save(bounds);
+                            if let Err(err) = updater::swap_executable(
+                                &verified.exe_path,
+                                &verified.part_path,
+                                &verified.old_path,
+                            ) {
+                                view.update_busy = false;
+                                view.update_state = UpdateUiState::Error(err);
+                                cx.notify();
+                                return;
+                            }
+                            if let Err(err) = updater::launch_updated_executable(&verified.exe_path)
+                            {
+                                view.update_busy = false;
+                                view.update_state = UpdateUiState::Error(err);
+                                cx.notify();
+                                return;
+                            }
+                            cx.quit();
+                        });
+                        break;
+                    }
+                }
+            }
+            if !finished {
+                let _ = this.update(cx, |view, cx| {
+                    view.update_busy = false;
+                    view.update_state = UpdateUiState::Error(
+                        "更新処理が予期せず中断されました。公式ページから手動でダウンロードしてください。"
+                            .into(),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn has_unsaved_edit(&self, cx: &App) -> bool {
@@ -746,6 +1017,7 @@ impl BoardView {
             || self.is_dialog_open
             || self.show_help
             || self.new_project_modal.is_some()
+            || self.update_modal_open
         {
             return;
         }
@@ -847,6 +1119,7 @@ impl BoardView {
             || self.is_dialog_open
             || self.show_help
             || self.new_project_modal.is_some()
+            || self.update_modal_open
         {
             return;
         }
@@ -1243,7 +1516,7 @@ impl BoardView {
     // --- Card Detail Drawer ---
 
     fn open_card_editor(&mut self, card_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.new_project_modal.is_some() {
+        if self.is_dialog_open || self.new_project_modal.is_some() || self.update_modal_open {
             return;
         }
         let Some((col_idx, _, card)) = self.doc.find_card(card_id) else {
@@ -1540,7 +1813,11 @@ impl BoardView {
     }
 
     fn toggle_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.is_dialog_open || self.new_project_modal.is_some() {
+        if self.editor.is_some()
+            || self.is_dialog_open
+            || self.new_project_modal.is_some()
+            || self.update_modal_open
+        {
             return;
         }
         self.show_help = !self.show_help;
@@ -1877,7 +2154,9 @@ impl BoardView {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_project_modal.is_some() {
+        if self.update_modal_open {
+            self.close_update_modal(window, cx);
+        } else if self.new_project_modal.is_some() {
             self.close_new_project_modal(window, cx);
         } else if self.editor.is_some() {
             self.close_card_editor(window, cx);
@@ -2099,6 +2378,28 @@ impl BoardView {
                             .text_color(t.text_primary)
                             .child("BoardDesk"),
                     )
+                    .when_some(self.update_available.clone(), |el, info| {
+                        el.child(
+                            div()
+                                .id("btn-update-badge")
+                                .flex_shrink_0()
+                                .px(px(6.5))
+                                .py(px(1.5))
+                                .rounded(px(999.0))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(t.accent)
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.accent)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.accent).text_color(t.accent_text))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_update_modal(false, window, cx);
+                                }))
+                                .child(format!("v{} あり", info.version)),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(1.0))
@@ -4179,6 +4480,619 @@ impl BoardView {
         )
     }
 
+    fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.update_modal_open {
+            return None;
+        }
+        let t = self.theme;
+        let auto_on = self.settings.auto_check_updates;
+        let in_progress = self.is_update_in_progress();
+        let state = self.update_state.clone();
+
+        let body_section = match state {
+            UpdateUiState::Available(info) => {
+                let can_self_update = info.can_self_update();
+                let notes_preview = summarize_release_notes(&info.release_notes);
+                let size_text = info
+                    .asset_size
+                    .map(|s| format!("（{}）", format_bytes_mb(s)))
+                    .unwrap_or_default();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.accent_soft)
+                            .border_1()
+                            .border_color(t.accent)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(format!("新しいバージョン v{} が利用可能です", info.version)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_secondary)
+                                    .child(format!(
+                                        "現在: v{CURRENT_VERSION}  →  最新: v{}{size_text}",
+                                        info.version
+                                    )),
+                            ),
+                    )
+                    .when_some(notes_preview, |el, notes| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .text_color(t.text_secondary)
+                                .child(notes),
+                        )
+                    })
+                    .when(!can_self_update, |el| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .bg(t.warning_bg)
+                                .text_size(px(11.0))
+                                .text_color(t.warning)
+                                .child("このリリースには自動更新用ファイルまたは SHA256SUMS.txt が不足しています。公式ページから取得してください。"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-update-later")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_secondary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_update_modal(window, cx);
+                                    }))
+                                    .child("後で"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-open-site")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_update_fallback_page(cx);
+                                    }))
+                                    .child("公式ページを開く"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-install")
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if can_self_update {
+                                        t.accent
+                                    } else {
+                                        t.card_elevated
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if can_self_update {
+                                        t.accent_text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .cursor(if can_self_update {
+                                        CursorStyle::PointingHand
+                                    } else {
+                                        CursorStyle::Arrow
+                                    })
+                                    .when(can_self_update, |el| {
+                                        el.hover(move |s| s.bg(t.accent_hover))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if can_self_update {
+                                            this.start_self_update(window, cx);
+                                        }
+                                    }))
+                                    .child("今すぐ更新して再起動"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Checking => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(12.0))
+                        .text_color(t.text_secondary)
+                        .child("GitHub Releases の最新バージョンを確認しています…"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-update-checking-site")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_update_fallback_page(cx);
+                                }))
+                                .child("公式ページを開く"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-update-checking-close")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_update_modal(window, cx);
+                                }))
+                                .child("閉じる"),
+                        ),
+                )
+                .into_any_element(),
+            UpdateUiState::Downloading { downloaded, total } => {
+                let ratio = total
+                    .filter(|&tot| tot > 0)
+                    .map(|tot| (downloaded as f32 / tot as f32).clamp(0.0, 1.0));
+                let status_line = match total {
+                    Some(tot) if tot > 0 => format!(
+                        "ダウンロード中… {} / {} ({:.0}%)",
+                        format_bytes_mb(downloaded),
+                        format_bytes_mb(tot),
+                        ratio.unwrap_or(0.0) * 100.0
+                    ),
+                    _ => format!("ダウンロード中… {}", format_bytes_mb(downloaded)),
+                };
+                let bar_w = ratio.unwrap_or(0.25) * 380.0;
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .child(status_line),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded(px(999.0))
+                                    .bg(t.bg)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(bar_w))
+                                            .rounded(px(999.0))
+                                            .bg(t.accent),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child("完了後に SHA-256 検証を行ってから自動で再起動します。"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Verifying => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.card_bg)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .child("SHA-256 チェックサムを検証しています…")
+                .into_any_element(),
+            UpdateUiState::Installing => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.accent_soft)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .child("実行ファイルを更新して再起動しています…")
+                .into_any_element(),
+            UpdateUiState::Error(msg) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.danger_bg)
+                        .border_1()
+                        .border_color(t.danger)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.danger)
+                                .child("更新を完了できませんでした"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(t.text_primary)
+                                .child(msg),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-update-err-later")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_update_modal(window, cx);
+                                }))
+                                .child("後で"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-update-err-retry")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .text_size(px(12.0))
+                                .text_color(t.text_primary)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_update_check(true, cx);
+                                }))
+                                .child("再確認"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-update-err-site")
+                                .flex_shrink_0()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.accent)
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.accent_text)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_update_fallback_page(cx);
+                                }))
+                                .child("公式ページを開く"),
+                        ),
+                )
+                .into_any_element(),
+            UpdateUiState::UpToDate | UpdateUiState::Idle => {
+                let is_up_to_date = matches!(self.update_state, UpdateUiState::UpToDate);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(if is_up_to_date { t.success_bg } else { t.card_bg })
+                            .border_1()
+                            .border_color(if is_up_to_date { t.success } else { t.border })
+                            .text_size(px(12.0))
+                            .text_color(if is_up_to_date {
+                                t.success
+                            } else {
+                                t.text_secondary
+                            })
+                            .child(if is_up_to_date {
+                                format!("最新バージョン (v{CURRENT_VERSION}) を使用しています。")
+                            } else {
+                                "最新バージョンの有無を確認できます。".to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-update-idle-site")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_secondary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_update_fallback_page(cx);
+                                    }))
+                                    .child("公式ページを開く"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-recheck")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_update_check(true, cx);
+                                    }))
+                                    .child("更新を確認"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-idle-close")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.accent)
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_text)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.accent_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_update_modal(window, cx);
+                                    }))
+                                    .child("閉じる"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .id("update-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(t.overlay_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(14.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_update_modal(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("update-modal-card")
+                        .w(px(450.0))
+                        .max_w_full()
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .bg(t.bar_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .rounded(px(10.0))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // Header
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child("ソフトウェア更新"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(t.card_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_muted)
+                                                .child(format!("v{CURRENT_VERSION}")),
+                                        ),
+                                )
+                                .when(!in_progress, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-update-modal-close")
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_muted)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |s| {
+                                                s.bg(t.card_bg).text_color(t.text_primary)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_update_modal(window, cx);
+                                            }))
+                                            .child("Esc"),
+                                    )
+                                }),
+                        )
+                        // Status & action body
+                        .child(body_section)
+                        // Auto-check toggle footer
+                        .child(
+                            div()
+                                .pt(px(10.0))
+                                .border_t_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_secondary)
+                                        .child("起動時の自動チェック（24時間ごと）"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-toggle-auto-update")
+                                        .flex_shrink_0()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .border_1()
+                                        .border_color(if auto_on { t.accent } else { t.border })
+                                        .bg(if auto_on { t.accent_soft } else { t.card_bg })
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if auto_on { t.accent } else { t.text_muted })
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.border_color(t.accent))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_auto_check_updates(cx);
+                                        }))
+                                        .child(if auto_on { "ON" } else { "OFF" }),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let modal_blocking = self.is_modal_blocking();
@@ -4315,6 +5229,32 @@ impl BoardView {
                     )
                     .child(
                         div()
+                            .id("btn-check-updates")
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_color(if self.update_available.is_some() {
+                                t.accent
+                            } else {
+                                t.text_muted
+                            })
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let should_check = this.update_available.is_none();
+                                this.open_update_modal(should_check, window, cx);
+                            }))
+                            .child(if self.update_busy
+                                && matches!(self.update_state, UpdateUiState::Checking)
+                            {
+                                "確認中…"
+                            } else {
+                                "更新確認"
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("btn-status-help")
                             .flex_shrink_0()
                             .px(px(6.0))
@@ -4415,6 +5355,36 @@ impl Render for BoardView {
             .children(self.render_card_drawer(cx))
             .children(self.render_new_project_modal(cx))
             .children(self.render_help_overlay(cx))
+            .children(self.render_update_modal(cx))
+    }
+}
+
+fn format_bytes_mb(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 0.1 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
+    }
+}
+
+fn summarize_release_notes(notes: &str) -> Option<String> {
+    let lines: Vec<&str> = notes
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    let mut chars = joined.chars();
+    let prefix: String = chars.by_ref().take(220).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
     }
 }
 
@@ -4566,5 +5536,12 @@ mod tests {
         }
         assert_eq!(truncate_tab_label("WireBench", 22), "WireBench");
         assert_eq!(truncate_tab_label("日本語プロジェクト名前テスト", 5), "日本語プロ…");
+        assert_eq!(format_bytes_mb(512), "1 KB");
+        assert_eq!(format_bytes_mb(12 * 1024 * 1024), "12.0 MB");
+        assert_eq!(summarize_release_notes("  \n\n "), None);
+        assert_eq!(
+            summarize_release_notes("Line 1\n\nLine 2\nLine 3\nLine 4\nLine 5"),
+            Some("Line 1\nLine 2\nLine 3\nLine 4".to_string())
+        );
     }
 }

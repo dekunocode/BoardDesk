@@ -3,6 +3,7 @@
 mod markdown;
 mod settings;
 mod ui;
+mod updater;
 mod watcher;
 mod win32;
 
@@ -18,7 +19,7 @@ use crate::settings::{
 use crate::ui::board_view::{self, BoardView};
 use crate::ui::{text_area, text_input};
 
-fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
+pub(crate) fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
     let (b, maximized) = match window.window_bounds() {
         WindowBounds::Maximized(b) => (b, true),
         WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (b, false),
@@ -33,6 +34,7 @@ fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     let initial_settings = load_settings();
 
     application().run(move |cx: &mut App| {
