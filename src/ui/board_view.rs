@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::Local;
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
+    AnyView, App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
     ScrollHandle, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
     transparent_black,
 };
@@ -265,6 +265,34 @@ impl Render for DragGhost {
             .text_color(self.theme.text_primary)
             .shadow_md()
             .child(self.title.clone())
+    }
+}
+
+struct SimpleTooltip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl SimpleTooltip {
+    fn build(text: impl Into<SharedString>, theme: Theme, cx: &mut App) -> AnyView {
+        let text = text.into();
+        cx.new(|_| Self { text, theme }).into()
+    }
+}
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(self.theme.card_elevated)
+            .border_1()
+            .border_color(self.theme.border_subtle)
+            .rounded(px(5.0))
+            .text_size(px(11.0))
+            .text_color(self.theme.text_primary)
+            .shadow_md()
+            .child(self.text.clone())
     }
 }
 
@@ -622,7 +650,7 @@ impl BoardView {
             self.update_busy = false;
             if manual {
                 self.update_state =
-                    UpdateUiState::Error(format!("更新確認スレッドの起動に失敗しました: {err}"));
+                    UpdateUiState::Error(format!("Failed to start update check thread: {err}"));
                 cx.notify();
             }
             return;
@@ -632,7 +660,7 @@ impl BoardView {
             let result = rx
                 .recv()
                 .await
-                .unwrap_or_else(|_| Err("更新確認が中断されました".into()));
+                .unwrap_or_else(|_| Err("Update check was interrupted.".into()));
             let _ = this.update(cx, |view, cx| {
                 view.update_busy = false;
                 match result {
@@ -675,7 +703,7 @@ impl BoardView {
         };
         if !info.can_self_update() {
             self.update_state = UpdateUiState::Error(
-                "このリリースには自動更新用アセットまたは SHA256SUMS.txt が含まれていません。公式ページから手動でダウンロードしてください。"
+                "This release is missing the self-update binary or SHA256SUMS.txt. Please download it manually from the download page."
                     .into(),
             );
             cx.notify();
@@ -711,7 +739,7 @@ impl BoardView {
         if let Err(err) = spawn_res {
             self.update_busy = false;
             self.update_state =
-                UpdateUiState::Error(format!("更新スレッドの起動に失敗しました: {err}"));
+                UpdateUiState::Error(format!("Failed to start update thread: {err}"));
             cx.notify();
             return;
         }
@@ -774,7 +802,7 @@ impl BoardView {
                 let _ = this.update(cx, |view, cx| {
                     view.update_busy = false;
                     view.update_state = UpdateUiState::Error(
-                        "更新処理が予期せず中断されました。公式ページから手動でダウンロードしてください。"
+                        "The update process was interrupted unexpectedly. Please download it manually from the download page."
                             .into(),
                     );
                     cx.notify();
@@ -2379,6 +2407,10 @@ impl BoardView {
                             .child("BoardDesk"),
                     )
                     .when_some(self.update_available.clone(), |el, info| {
+                        let tooltip_text = SharedString::from(format!(
+                            "Update available: v{}",
+                            info.version
+                        ));
                         el.child(
                             div()
                                 .id("btn-update-badge")
@@ -2394,10 +2426,13 @@ impl BoardView {
                                 .text_color(t.accent)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(move |s| s.bg(t.accent).text_color(t.accent_text))
+                                .tooltip(move |_, cx| {
+                                    SimpleTooltip::build(tooltip_text.clone(), t, cx)
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_update_modal(false, window, cx);
                                 }))
-                                .child(format!("v{} あり", info.version)),
+                                .child(format!("↑ v{}", info.version)),
                         )
                     })
                     .child(
@@ -4495,7 +4530,7 @@ impl BoardView {
                 let notes_preview = summarize_release_notes(&info.release_notes);
                 let size_text = info
                     .asset_size
-                    .map(|s| format!("（{}）", format_bytes_mb(s)))
+                    .map(|s| format!(" ({})", format_bytes_mb(s)))
                     .unwrap_or_default();
 
                 div()
@@ -4517,14 +4552,14 @@ impl BoardView {
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
-                                    .child(format!("新しいバージョン v{} が利用可能です", info.version)),
+                                    .child(format!("Update Available: v{}", info.version)),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(t.text_secondary)
                                     .child(format!(
-                                        "現在: v{CURRENT_VERSION}  →  最新: v{}{size_text}",
+                                        "Current: v{CURRENT_VERSION}  →  Latest: v{}{size_text}",
                                         info.version
                                     )),
                             ),
@@ -4552,7 +4587,7 @@ impl BoardView {
                                 .bg(t.warning_bg)
                                 .text_size(px(11.0))
                                 .text_color(t.warning)
-                                .child("このリリースには自動更新用ファイルまたは SHA256SUMS.txt が不足しています。公式ページから取得してください。"),
+                                .child("This release is missing the self-update binary or SHA256SUMS.txt. Please download it manually from the download page."),
                         )
                     })
                     .child(
@@ -4579,7 +4614,7 @@ impl BoardView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_update_modal(window, cx);
                                     }))
-                                    .child("後で"),
+                                    .child("Later"),
                             )
                             .child(
                                 div()
@@ -4598,7 +4633,7 @@ impl BoardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_update_fallback_page(cx);
                                     }))
-                                    .child("公式ページを開く"),
+                                    .child("Download Page"),
                             )
                             .child(
                                 div()
@@ -4632,7 +4667,7 @@ impl BoardView {
                                             this.start_self_update(window, cx);
                                         }
                                     }))
-                                    .child("今すぐ更新して再起動"),
+                                    .child("Update & Restart"),
                             ),
                     )
                     .into_any_element()
@@ -4650,7 +4685,7 @@ impl BoardView {
                         .border_color(t.border)
                         .text_size(px(12.0))
                         .text_color(t.text_secondary)
-                        .child("GitHub Releases の最新バージョンを確認しています…"),
+                        .child("Checking GitHub Releases for updates..."),
                 )
                 .child(
                     div()
@@ -4675,7 +4710,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_update_fallback_page(cx);
                                 }))
-                                .child("公式ページを開く"),
+                                .child("Download Page"),
                         )
                         .child(
                             div()
@@ -4694,7 +4729,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_update_modal(window, cx);
                                 }))
-                                .child("閉じる"),
+                                .child("Close"),
                         ),
                 )
                 .into_any_element(),
@@ -4704,12 +4739,12 @@ impl BoardView {
                     .map(|tot| (downloaded as f32 / tot as f32).clamp(0.0, 1.0));
                 let status_line = match total {
                     Some(tot) if tot > 0 => format!(
-                        "ダウンロード中… {} / {} ({:.0}%)",
+                        "Downloading... {} / {} ({:.0}%)",
                         format_bytes_mb(downloaded),
                         format_bytes_mb(tot),
                         ratio.unwrap_or(0.0) * 100.0
                     ),
-                    _ => format!("ダウンロード中… {}", format_bytes_mb(downloaded)),
+                    _ => format!("Downloading... {}", format_bytes_mb(downloaded)),
                 };
                 let bar_w = ratio.unwrap_or(0.25) * 380.0;
 
@@ -4752,7 +4787,7 @@ impl BoardView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(t.text_muted)
-                                    .child("完了後に SHA-256 検証を行ってから自動で再起動します。"),
+                                    .child("SHA-256 checksum will be verified before restarting."),
                             ),
                     )
                     .into_any_element()
@@ -4765,7 +4800,7 @@ impl BoardView {
                 .border_color(t.accent)
                 .text_size(px(12.0))
                 .text_color(t.text_primary)
-                .child("SHA-256 チェックサムを検証しています…")
+                .child("Verifying SHA-256 checksum...")
                 .into_any_element(),
             UpdateUiState::Installing => div()
                 .p(px(10.0))
@@ -4775,7 +4810,7 @@ impl BoardView {
                 .border_color(t.accent)
                 .text_size(px(12.0))
                 .text_color(t.text_primary)
-                .child("実行ファイルを更新して再起動しています…")
+                .child("Installing update and restarting...")
                 .into_any_element(),
             UpdateUiState::Error(msg) => div()
                 .flex()
@@ -4796,7 +4831,7 @@ impl BoardView {
                                 .text_size(px(12.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(t.danger)
-                                .child("更新を完了できませんでした"),
+                                .child("Update Failed"),
                         )
                         .child(
                             div()
@@ -4830,7 +4865,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_update_modal(window, cx);
                                 }))
-                                .child("後で"),
+                                .child("Later"),
                         )
                         .child(
                             div()
@@ -4849,7 +4884,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_update_check(true, cx);
                                 }))
-                                .child("再確認"),
+                                .child("Retry"),
                         )
                         .child(
                             div()
@@ -4867,7 +4902,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_update_fallback_page(cx);
                                 }))
-                                .child("公式ページを開く"),
+                                .child("Download Page"),
                         ),
                 )
                 .into_any_element(),
@@ -4891,9 +4926,9 @@ impl BoardView {
                                 t.text_secondary
                             })
                             .child(if is_up_to_date {
-                                format!("最新バージョン (v{CURRENT_VERSION}) を使用しています。")
+                                format!("You are up to date (v{CURRENT_VERSION}).")
                             } else {
-                                "最新バージョンの有無を確認できます。".to_string()
+                                "Check GitHub Releases for the latest version.".to_string()
                             }),
                     )
                     .child(
@@ -4920,7 +4955,7 @@ impl BoardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_update_fallback_page(cx);
                                     }))
-                                    .child("公式ページを開く"),
+                                    .child("Download Page"),
                             )
                             .child(
                                 div()
@@ -4939,7 +4974,7 @@ impl BoardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_update_check(true, cx);
                                     }))
-                                    .child("更新を確認"),
+                                    .child("Check Again"),
                             )
                             .child(
                                 div()
@@ -4957,7 +4992,7 @@ impl BoardView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_update_modal(window, cx);
                                     }))
-                                    .child("閉じる"),
+                                    .child("Close"),
                             ),
                     )
                     .into_any_element()
@@ -5013,7 +5048,7 @@ impl BoardView {
                                                 .text_size(px(14.0))
                                                 .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(t.text_primary)
-                                                .child("ソフトウェア更新"),
+                                                .child("Check for Updates"),
                                         )
                                         .child(
                                             div()
@@ -5066,7 +5101,7 @@ impl BoardView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_secondary)
-                                        .child("起動時の自動チェック（24時間ごと）"),
+                                        .child("Check automatically on startup (daily)"),
                                 )
                                 .child(
                                     div()
@@ -5227,32 +5262,58 @@ impl BoardView {
                             }))
                             .child(if done_sync { "Auto ✓" } else { "Auto ○" }),
                     )
-                    .child(
+                    .child({
+                        let is_checking = self.update_busy
+                            && matches!(self.update_state, UpdateUiState::Checking);
+                        let available_ver =
+                            self.update_available.as_ref().map(|info| info.version.clone());
+                        let tooltip_text: SharedString = if is_checking {
+                            "Checking for updates...".into()
+                        } else if let Some(ver) = available_ver.as_ref() {
+                            format!("Update available: v{ver}").into()
+                        } else {
+                            "Check for updates".into()
+                        };
+                        let has_update = available_ver.is_some();
+
                         div()
                             .id("btn-check-updates")
                             .flex_shrink_0()
-                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
-                            .text_color(if self.update_available.is_some() {
+                            .text_color(if has_update || is_checking {
                                 t.accent
                             } else {
                                 t.text_muted
                             })
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            .tooltip(move |_, cx| SimpleTooltip::build(tooltip_text.clone(), t, cx))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let should_check = this.update_available.is_none();
                                 this.open_update_modal(should_check, window, cx);
                             }))
-                            .child(if self.update_busy
-                                && matches!(self.update_state, UpdateUiState::Checking)
-                            {
-                                "確認中…"
-                            } else {
-                                "更新確認"
-                            }),
-                    )
+                            .child(div().text_size(px(12.0)).child("↻"))
+                            .when_some(available_ver, |el, ver| {
+                                el.child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(5.0))
+                                        .rounded(px(999.0))
+                                        .bg(t.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(format!("v{ver}")),
+                                )
+                            })
+                    })
                     .child(
                         div()
                             .id("btn-status-help")
