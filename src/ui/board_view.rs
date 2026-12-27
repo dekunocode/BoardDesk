@@ -4,28 +4,34 @@ use std::time::Duration;
 
 use chrono::Local;
 use gpui::{
-    AnyView, App, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
-    ScrollHandle, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
-    transparent_black,
+    AnyView, App, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    MouseButton, ObjectFit, ScrollHandle, SharedString, Subscription, Task, Window, actions, div,
+    img, prelude::*, px, transparent_black,
 };
 
+use crate::attachments;
+use crate::hotkey::{GlobalHotkeyManager, HotkeyStatus};
 use crate::markdown::model::{normalize_notes_for_compare, sanitize_single_line};
 use crate::markdown::{
     BoardDoc, Card, History, Priority, SAMPLE_BOARD_MD, STANDARD_COLUMN_COUNT,
-    STANDARD_COLUMN_NAMES, atomic_write_file, ensure_board_file, new_project_board_md, parse_board,
-    parse_tags_field, serialize_board, validate_due_field,
+    STANDARD_COLUMN_NAMES, atomic_write_file, checklist_progress, ensure_board_file,
+    extract_card_urls, new_project_board_md, parse_board, parse_card_checklist, parse_tags_field,
+    plain_note_lines, serialize_board, validate_due_field,
 };
+use crate::sendto;
 use crate::settings::{
     AppSettings, StoredWindowBounds, close_tab_at, compute_tab_labels, default_board_dir,
     default_board_path, is_valid_bounds_for_save, normalize_path_key, project_file_path_in_dir,
     resolve_startup_tabs, sanitize_project_name, save_settings, upsert_tab,
 };
+use crate::ui::command_palette::CommandPaletteState;
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
+use crate::ui::v030_ux::QuickCaptureState;
 use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::watcher::{BoardWatcher, ExternalChangeAction, classify_disk_change};
-use crate::win32::{HwndHandle, extract_hwnd, open_in_default_editor};
+use crate::win32::{self, HwndHandle, WinRect, extract_hwnd, open_in_default_editor};
 
 actions!(
     board_desk,
@@ -64,6 +70,10 @@ actions!(
         SelectTab9,
         OpenExternalEditor,
         ToggleTheme,
+        ToggleCommandPalette,
+        OpenQuickCapture,
+        ToggleMiniSticky,
+        OpenSettings,
         UndoAction,
         RedoAction,
         CloseOverlay,
@@ -148,6 +158,10 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-8", SelectTab8, board_ctx),
         KeyBinding::new("ctrl-9", SelectTab9, board_ctx),
         // Global board shortcuts
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, board_ctx),
+        KeyBinding::new("ctrl-shift-b", OpenQuickCapture, board_ctx),
+        KeyBinding::new("ctrl-shift-p", ToggleMiniSticky, board_ctx),
+        KeyBinding::new("ctrl-,", OpenSettings, board_ctx),
         KeyBinding::new("ctrl-f", FocusSearch, board_ctx),
         KeyBinding::new("ctrl-t", ToggleTheme, board_ctx),
         KeyBinding::new("escape", CloseOverlay, board_ctx),
@@ -268,13 +282,13 @@ impl Render for DragGhost {
     }
 }
 
-struct SimpleTooltip {
+pub(super) struct SimpleTooltip {
     text: SharedString,
     theme: Theme,
 }
 
 impl SimpleTooltip {
-    fn build(text: impl Into<SharedString>, theme: Theme, cx: &mut App) -> AnyView {
+    pub(super) fn build(text: impl Into<SharedString>, theme: Theme, cx: &mut App) -> AnyView {
         let text = text.into();
         cx.new(|_| Self { text, theme }).into()
     }
@@ -296,16 +310,16 @@ impl Render for SimpleTooltip {
     }
 }
 
-struct CardEditorState {
-    card_id: u64,
-    panel_focus: FocusHandle,
-    checked: bool,
-    priority: Option<Priority>,
-    title_input: Entity<TextInput>,
-    tags_input: Entity<TextInput>,
-    due_input: Entity<TextInput>,
-    notes_area: Entity<TextArea>,
-    error_msg: Option<String>,
+pub(super) struct CardEditorState {
+    pub(super) card_id: u64,
+    pub(super) panel_focus: FocusHandle,
+    pub(super) checked: bool,
+    pub(super) priority: Option<Priority>,
+    pub(super) title_input: Entity<TextInput>,
+    pub(super) tags_input: Entity<TextInput>,
+    pub(super) due_input: Entity<TextInput>,
+    pub(super) notes_area: Entity<TextArea>,
+    pub(super) error_msg: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -352,13 +366,13 @@ impl CardEditorState {
     }
 }
 
-struct NewProjectModalState {
+pub(super) struct NewProjectModalState {
     input: Entity<TextInput>,
     error_msg: Option<String>,
     _sub: Subscription,
 }
 
-enum InlineInputMode {
+pub(super) enum InlineInputMode {
     None,
     AddCard {
         slot: usize,
@@ -368,7 +382,7 @@ enum InlineInputMode {
 }
 
 #[derive(Debug, Clone)]
-enum UpdateUiState {
+pub(super) enum UpdateUiState {
     Idle,
     Checking,
     UpToDate,
@@ -380,42 +394,55 @@ enum UpdateUiState {
 }
 
 pub struct BoardView {
-    focus_handle: FocusHandle,
-    main_hwnd: Option<HwndHandle>,
-    settings: AppSettings,
-    theme: Theme,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) main_hwnd: Option<HwndHandle>,
+    pub(super) settings: AppSettings,
+    pub(super) theme: Theme,
 
-    open_tabs: Vec<PathBuf>,
-    active_tab_index: usize,
-    board_path: PathBuf,
-    doc: BoardDoc,
-    last_disk_content: String,
-    history: History,
+    pub(super) open_tabs: Vec<PathBuf>,
+    pub(super) active_tab_index: usize,
+    pub(super) board_path: PathBuf,
+    pub(super) doc: BoardDoc,
+    pub(super) last_disk_content: String,
+    pub(super) history: History,
 
     // Selection & scroll tracking
-    selected_col: usize,
-    selected_card_id: Option<u64>,
+    pub(super) selected_col: usize,
+    pub(super) selected_card_id: Option<u64>,
     col_scroll_handles: [ScrollHandle; STANDARD_COLUMN_COUNT],
     tab_scroll_handle: ScrollHandle,
 
     // Filters
-    search_input: Entity<TextInput>,
+    pub(super) search_input: Entity<TextInput>,
     _search_sub: Subscription,
-    active_tag_filter: Option<String>,
-    active_priority_filter: Option<Priority>,
+    pub(super) active_tag_filter: Option<String>,
+    pub(super) active_priority_filter: Option<Priority>,
 
     // Editing / Overlays
-    editor: Option<CardEditorState>,
-    new_project_modal: Option<NewProjectModalState>,
-    inline_mode: InlineInputMode,
-    show_help: bool,
-    is_dialog_open: bool,
+    pub(super) editor: Option<CardEditorState>,
+    pub(super) new_project_modal: Option<NewProjectModalState>,
+    pub(super) inline_mode: InlineInputMode,
+    pub(super) show_help: bool,
+    pub(super) is_dialog_open: bool,
+
+    // v0.3.0 UX kit & 3 UX features
+    pub(super) palette: CommandPaletteState,
+    _palette_sub: Subscription,
+    pub(super) quick_capture: Option<QuickCaptureState>,
+    pub(super) settings_modal_open: bool,
+    pub(super) sendto_registered: bool,
+    pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
+    pub(super) _hotkey_task: Option<Task<()>>,
+    pub(super) hotkey_status: HotkeyStatus,
+    pub(super) mini_sticky_card_id: Option<u64>,
+    pub(super) saved_normal_win_rect: Option<WinRect>,
+    pub(super) saved_normal_bounds: Option<StoredWindowBounds>,
 
     // Self-updater
-    update_available: Option<UpdateInfo>,
-    update_modal_open: bool,
-    update_busy: bool,
-    update_state: UpdateUiState,
+    pub(super) update_available: Option<UpdateInfo>,
+    pub(super) update_modal_open: bool,
+    pub(super) update_busy: bool,
+    pub(super) update_state: UpdateUiState,
 
     // Watcher & conflict guard
     _watcher: Option<BoardWatcher>,
@@ -435,10 +462,16 @@ impl Focusable for BoardView {
 }
 
 impl BoardView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, mut settings: AppSettings) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut settings: AppSettings,
+        cli_paths: Vec<PathBuf>,
+    ) -> Self {
         let theme = settings.theme.to_theme();
         let main_hwnd = extract_hwnd(window);
         let focus_handle = cx.focus_handle();
+        let loc = crate::i18n::Localizer::new(settings.language);
 
         // Resolve startup tabs (backward-compatible with `board_path` / `last_file`, skipping missing files).
         let fallback_path = default_board_path();
@@ -466,16 +499,8 @@ impl BoardView {
             .and_then(|ci| doc.columns[ci].card_at(0))
             .map(|c| c.id);
 
-        let search_input = cx.new(|cx| {
-            TextInput::new(
-                "bd-search",
-                "Search cards, notes, #tags... (Ctrl+F)",
-                "",
-                28.0,
-                theme,
-                cx,
-            )
-        });
+        let search_ph = loc.get("filter.search_placeholder").to_string();
+        let search_input = cx.new(|cx| TextInput::new("bd-search", search_ph, "", 28.0, theme, cx));
         let search_sub = cx.subscribe_in(
             &search_input,
             window,
@@ -494,6 +519,29 @@ impl BoardView {
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
+                TextInputEvent::PasteNonText => {}
+            },
+        );
+
+        let pal_ph = loc.get("palette.placeholder").to_string();
+        let palette = CommandPaletteState::new(pal_ph, theme, cx);
+        let palette_sub = cx.subscribe_in(
+            &palette.input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => {
+                    this.palette.selected_index = 0;
+                    this.palette.scroll_handle.scroll_to_item(0);
+                    cx.notify();
+                }
+                TextInputEvent::Submit | TextInputEvent::SubmitContinue => {
+                    this.submit_palette_selection(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.palette.close(&this.focus_handle, window, cx);
+                    cx.notify();
+                }
+                TextInputEvent::PasteNonText => {}
             },
         );
 
@@ -521,6 +569,17 @@ impl BoardView {
             inline_mode: InlineInputMode::None,
             show_help: false,
             is_dialog_open: false,
+            palette,
+            _palette_sub: palette_sub,
+            quick_capture: None,
+            settings_modal_open: false,
+            sendto_registered: sendto::is_registered(),
+            hotkey_manager: None,
+            _hotkey_task: None,
+            hotkey_status: HotkeyStatus::Disabled,
+            mini_sticky_card_id: None,
+            saved_normal_win_rect: None,
+            saved_normal_bounds: None,
             update_available: None,
             update_modal_open: false,
             update_busy: false,
@@ -535,6 +594,10 @@ impl BoardView {
 
         view.scroll_active_tab_into_view();
         view.start_watcher(cx);
+        view.init_global_hotkey(window, cx);
+        if !cli_paths.is_empty() {
+            view.ingest_external_files(cli_paths, cx);
+        }
         if updater::should_auto_check(
             view.settings.auto_check_updates,
             view.settings.last_update_check_epoch,
@@ -547,8 +610,17 @@ impl BoardView {
     }
 
     pub fn shutdown_and_save(&mut self, bounds: StoredWindowBounds) {
-        if is_valid_bounds_for_save(&bounds) {
-            self.settings.window_bounds = Some(bounds);
+        self.hotkey_manager = None;
+        let bounds_to_save = if self.mini_sticky_card_id.is_some() {
+            if let Some(hwnd) = self.main_hwnd {
+                win32::exit_mini_sticky_window(hwnd, self.saved_normal_win_rect.take());
+            }
+            self.saved_normal_bounds.take().unwrap_or(bounds)
+        } else {
+            bounds
+        };
+        if is_valid_bounds_for_save(&bounds_to_save) {
+            self.settings.window_bounds = Some(bounds_to_save);
         }
         self.sync_settings_tabs();
     }
@@ -570,6 +642,10 @@ impl BoardView {
             || self.show_help
             || self.new_project_modal.is_some()
             || self.update_modal_open
+            || self.palette.open
+            || self.quick_capture.is_some()
+            || self.settings_modal_open
+            || self.mini_sticky_card_id.is_some()
     }
 
     fn is_update_in_progress(&self) -> bool {
@@ -581,7 +657,7 @@ impl BoardView {
         )
     }
 
-    fn open_update_modal(
+    pub(super) fn open_update_modal(
         &mut self,
         trigger_check: bool,
         window: &mut Window,
@@ -822,7 +898,7 @@ impl BoardView {
         }
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
         self.status_toast = Some(msg.into());
@@ -910,12 +986,26 @@ impl BoardView {
     }
 
     fn apply_disk_reload(&mut self, disk_text: String, cx: &mut Context<Self>) {
+        let pinned_title = self
+            .mini_sticky_card_id
+            .and_then(|id| self.doc.find_card(id))
+            .map(|(_, _, c)| c.title.clone());
         self.doc = parse_board(&disk_text);
         self.last_disk_content = disk_text;
         self.external_conflict = None;
         self.history.clear();
+        if let Some(title) = pinned_title {
+            self.mini_sticky_card_id = self
+                .doc
+                .columns
+                .iter()
+                .flat_map(|col| col.cards())
+                .find(|c| c.title == title)
+                .map(|c| c.id);
+        }
         self.clamp_selection(cx);
-        self.show_toast("Reloaded external changes", cx);
+        let msg = self.loc().get("status.toast_reloaded").to_string();
+        self.show_toast(msg, cx);
     }
 
     fn resolve_conflict_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -944,7 +1034,7 @@ impl BoardView {
         }
     }
 
-    fn save_board_to_disk(&mut self, toast: Option<&str>, cx: &mut Context<Self>) -> bool {
+    pub(super) fn save_board_to_disk(&mut self, toast: Option<&str>, cx: &mut Context<Self>) -> bool {
         let serialized = serialize_board(&self.doc);
         // Record before write so watcher events from our atomic rename are always suppressed;
         // restore on failure so disk state tracking never diverges.
@@ -966,7 +1056,7 @@ impl BoardView {
         }
     }
 
-    fn mutate_board(
+    pub(super) fn mutate_board(
         &mut self,
         toast: Option<&str>,
         cx: &mut Context<Self>,
@@ -1006,7 +1096,7 @@ impl BoardView {
 
     /// Saves or cleanly closes any open Edit Card drawer / inline add input before leaving the active tab.
     /// Returns `false` if leaving must be aborted (invalid edits or unresolved disk conflict).
-    fn prepare_leave_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn prepare_leave_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(ed) = &self.editor {
             if ed.has_marked_text(cx) {
                 return false;
@@ -1081,7 +1171,7 @@ impl BoardView {
         }
     }
 
-    fn open_tab_from_path(
+    pub(super) fn open_tab_from_path(
         &mut self,
         path: PathBuf,
         toast_override: Option<String>,
@@ -1195,7 +1285,7 @@ impl BoardView {
         }
     }
 
-    fn trigger_open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn trigger_open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_modal_blocking() || !self.prepare_leave_active_tab(window, cx) {
             return;
         }
@@ -1225,7 +1315,7 @@ impl BoardView {
         .detach();
     }
 
-    fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_modal_blocking() || !self.prepare_leave_active_tab(window, cx) {
             return;
         }
@@ -1255,6 +1345,7 @@ impl BoardView {
                     }
                     cx.notify();
                 }
+                TextInputEvent::PasteNonText => {}
             },
         );
         self.new_project_modal = Some(NewProjectModalState {
@@ -1311,14 +1402,14 @@ impl BoardView {
         window.focus(&self.focus_handle, cx);
     }
 
-    fn open_in_external_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_in_external_editor(&mut self, cx: &mut Context<Self>) {
         match open_in_default_editor(&self.board_path) {
             Ok(()) => self.show_toast("Opened in default editor", cx),
             Err(err) => self.show_toast(err, cx),
         }
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.settings.theme = self.settings.theme.toggle();
         self.theme = self.settings.theme.to_theme();
         save_settings(&self.settings);
@@ -1326,6 +1417,10 @@ impl BoardView {
         let theme = self.theme;
         self.search_input
             .update(cx, |inp, cx| inp.set_theme(theme, cx));
+        self.palette.set_theme(theme, cx);
+        if let Some(qc) = &self.quick_capture {
+            qc.input.update(cx, |i, cx| i.set_theme(theme, cx));
+        }
         if let Some(ed) = &self.editor {
             ed.title_input.update(cx, |i, cx| i.set_theme(theme, cx));
             ed.tags_input.update(cx, |i, cx| i.set_theme(theme, cx));
@@ -1355,7 +1450,7 @@ impl BoardView {
         self.show_toast(msg, cx);
     }
 
-    fn toggle_done_collapsed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_done_collapsed(&mut self, cx: &mut Context<Self>) {
         self.settings.done_collapsed = !self.settings.done_collapsed;
         if self.settings.done_collapsed
             && matches!(self.inline_mode, InlineInputMode::AddCard { slot: 2, .. })
@@ -1426,7 +1521,7 @@ impl BoardView {
             .collect()
     }
 
-    fn clamp_selection(&mut self, cx: &App) {
+    pub(super) fn clamp_selection(&mut self, cx: &App) {
         self.selected_col = self.selected_col.min(STANDARD_COLUMN_COUNT - 1);
         let query_lower = self.search_input.read(cx).text().trim().to_lowercase();
         if let Some(card_id) = self.selected_card_id
@@ -1446,7 +1541,7 @@ impl BoardView {
 
     // --- Inline input modes ---
 
-    fn start_add_card(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_add_card(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         if slot >= STANDARD_COLUMN_COUNT || self.is_modal_blocking() {
             return;
         }
@@ -1474,7 +1569,7 @@ impl BoardView {
                 TextInputEvent::Submit => this.commit_inline_input(window, cx),
                 TextInputEvent::SubmitContinue => this.commit_inline_input_continue(window, cx),
                 TextInputEvent::Escape => this.cancel_inline_input(window, cx),
-                TextInputEvent::Changed => {}
+                TextInputEvent::Changed | TextInputEvent::PasteNonText => {}
             },
         );
         self.inline_mode = InlineInputMode::AddCard {
@@ -1543,7 +1638,7 @@ impl BoardView {
 
     // --- Card Detail Drawer ---
 
-    fn open_card_editor(&mut self, card_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_card_editor(&mut self, card_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_dialog_open || self.new_project_modal.is_some() || self.update_modal_open {
             return;
         }
@@ -1606,6 +1701,7 @@ impl BoardView {
                         cx.notify();
                     }
                 }
+                TextInputEvent::PasteNonText => {}
             },
         );
         let sub_tags = cx.subscribe_in(
@@ -1616,7 +1712,7 @@ impl BoardView {
                     this.save_card_editor(window, cx)
                 }
                 TextInputEvent::Escape => this.close_card_editor(window, cx),
-                TextInputEvent::Changed => {}
+                TextInputEvent::Changed | TextInputEvent::PasteNonText => {}
             },
         );
         let sub_due = cx.subscribe_in(
@@ -1635,6 +1731,7 @@ impl BoardView {
                         cx.notify();
                     }
                 }
+                TextInputEvent::PasteNonText => {}
             },
         );
         let sub_notes = cx.subscribe_in(
@@ -1667,7 +1764,7 @@ impl BoardView {
         self.try_save_card_editor(window, cx, false);
     }
 
-    fn try_save_card_editor(
+    pub(super) fn try_save_card_editor(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1725,14 +1822,25 @@ impl BoardView {
         cx.notify();
     }
 
+    fn delete_card_with_cleanup(&mut self, card_id: u64, cx: &mut Context<Self>) {
+        let deleted_refs = self
+            .doc
+            .find_card(card_id)
+            .map(|(_, _, c)| attachments::extract_card_attachments(&c.raw_notes))
+            .unwrap_or_default();
+        let toast = self.loc().get("status.toast_card_deleted").to_string();
+        let deleted = self.mutate_board(Some(&toast), cx, |doc, _| doc.delete_card(card_id));
+        if deleted && !deleted_refs.is_empty() {
+            attachments::cleanup_unreferenced_attachments(&deleted_refs, &self.doc);
+        }
+    }
+
     fn delete_card_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = self.editor.take() else {
             return;
         };
         let card_id = ed.card_id;
-        self.mutate_board(Some("Card deleted (Ctrl+Z to undo)"), cx, |doc, _| {
-            doc.delete_card(card_id)
-        });
+        self.delete_card_with_cleanup(card_id, cx);
         window.focus(&self.focus_handle, cx);
     }
 
@@ -1840,7 +1948,7 @@ impl BoardView {
         cx.notify();
     }
 
-    fn toggle_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.is_some()
             || self.is_dialog_open
             || self.new_project_modal.is_some()
@@ -1858,7 +1966,7 @@ impl BoardView {
 
     // --- Keyboard Action Handlers ---
 
-    fn scroll_selected_card_into_view(&self, cx: &App) {
+    pub(super) fn scroll_selected_card_into_view(&self, cx: &App) {
         let Some(card_id) = self.selected_card_id else {
             return;
         };
@@ -2031,9 +2139,7 @@ impl BoardView {
             return;
         }
         if let Some(id) = self.selected_card_id {
-            self.mutate_board(Some("Card deleted (Ctrl+Z to undo)"), cx, |doc, _| {
-                doc.delete_card(id)
-            });
+            self.delete_card_with_cleanup(id, cx);
         }
     }
 
@@ -2169,6 +2275,39 @@ impl BoardView {
         }
     }
 
+    fn on_toggle_command_palette(
+        &mut self,
+        _: &ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_command_palette(window, cx);
+    }
+
+    fn on_open_quick_capture(
+        &mut self,
+        _: &OpenQuickCapture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_quick_capture(window, cx);
+    }
+
+    fn on_toggle_mini_sticky(
+        &mut self,
+        _: &ToggleMiniSticky,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_dialog_open {
+            self.toggle_mini_sticky_selected(window, cx);
+        }
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_modal(window, cx);
+    }
+
     fn on_undo(&mut self, _: &UndoAction, _: &mut Window, cx: &mut Context<Self>) {
         if !self.is_modal_blocking() {
             self.undo(cx);
@@ -2182,7 +2321,14 @@ impl BoardView {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_modal_open {
+        if self.palette.open {
+            self.palette.close(&self.focus_handle, window, cx);
+            cx.notify();
+        } else if self.quick_capture.is_some() {
+            self.close_quick_capture(window, cx);
+        } else if self.settings_modal_open {
+            self.close_settings_modal(window, cx);
+        } else if self.update_modal_open {
             self.close_update_modal(window, cx);
         } else if self.new_project_modal.is_some() {
             self.close_new_project_modal(window, cx);
@@ -2192,6 +2338,8 @@ impl BoardView {
             self.show_help = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
+        } else if self.mini_sticky_card_id.is_some() {
+            self.exit_mini_sticky(window, cx);
         } else if !matches!(self.inline_mode, InlineInputMode::None) {
             self.cancel_inline_input(window, cx);
         } else if !self.search_input.read(cx).text().is_empty()
@@ -2367,10 +2515,22 @@ impl BoardView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let loc = self.loc();
         let total = self.doc.standard_total_cards();
         let done = self.doc.standard_done_cards();
         let done_collapsed = self.settings.done_collapsed;
-        let theme_label = self.settings.theme.label();
+        let theme_label = match self.settings.theme {
+            crate::ui::theme::ThemeMode::Dark => loc.get("toolbar.theme_dark").to_string(),
+            crate::ui::theme::ThemeMode::Light => loc.get("toolbar.theme_light").to_string(),
+        };
+        let lang_badge = self.settings.language.short_badge();
+        let cap_tip = SharedString::from(loc.fmt(
+            "toolbar.capture_tooltip",
+            &[("hotkey", self.settings.quick_capture_hotkey.label())],
+        ));
+        let pal_tip = SharedString::from(loc.get("toolbar.palette_tooltip").to_string());
+        let set_tip = SharedString::from(loc.get("toolbar.settings_tooltip").to_string());
+        let lang_tip = SharedString::from(loc.get("toolbar.lang_tooltip").to_string());
         let dialogs_disabled = self.is_dialog_open;
         let labels = compute_tab_labels(&self.open_tabs);
         let can_close = self.open_tabs.len() > 1;
@@ -2580,7 +2740,7 @@ impl BoardView {
                             .child("+"),
                     ),
             )
-            // Right: progress badge + primary actions
+            // Right: progress badge + primary actions + deku-ux-kit controls
             .child(
                 div()
                     .flex()
@@ -2590,7 +2750,7 @@ impl BoardView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .mr(px(4.0))
+                            .mr(px(2.0))
                             .px(px(6.0))
                             .py(px(1.5))
                             .rounded(px(5.0))
@@ -2602,24 +2762,35 @@ impl BoardView {
                             .child(format!("{done}/{total} ✓")),
                     )
                     .child(
-                        self.toolbar_button("btn-open", "Open", false, dialogs_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_open_file_dialog(window, cx);
-                            })),
+                        self.toolbar_button(
+                            "btn-quick-capture",
+                            format!("⚡ {}", loc.get("toolbar.capture")),
+                            self.quick_capture.is_some(),
+                            dialogs_disabled,
+                        )
+                        .tooltip(move |_, cx| SimpleTooltip::build(cap_tip.clone(), t, cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_quick_capture(window, cx);
+                        })),
                     )
                     .child(
-                        self.toolbar_button("btn-editor", "Editor", false, false)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_in_external_editor(cx);
-                            })),
+                        self.toolbar_button(
+                            "btn-open",
+                            loc.get("toolbar.open").to_string(),
+                            false,
+                            dialogs_disabled,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_open_file_dialog(window, cx);
+                        })),
                     )
                     .child(
                         self.toolbar_button(
                             "btn-done-collapse",
                             if done_collapsed {
-                                "Show Done"
+                                loc.get("toolbar.show_done").to_string()
                             } else {
-                                "Hide Done"
+                                loc.get("toolbar.hide_done").to_string()
                             },
                             done_collapsed,
                             false,
@@ -2632,6 +2803,27 @@ impl BoardView {
                         self.toolbar_button("btn-theme", theme_label, false, false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_theme(cx);
+                            })),
+                    )
+                    .child(
+                        self.toolbar_button("btn-lang-toggle", lang_badge, false, false)
+                            .tooltip(move |_, cx| SimpleTooltip::build(lang_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quick_toggle_language(cx);
+                            })),
+                    )
+                    .child(
+                        self.toolbar_button("btn-command-palette", ">_", self.palette.open, dialogs_disabled)
+                            .tooltip(move |_, cx| SimpleTooltip::build(pal_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_command_palette(window, cx);
+                            })),
+                    )
+                    .child(
+                        self.toolbar_button("btn-settings", "⚙", self.settings_modal_open, dialogs_disabled)
+                            .tooltip(move |_, cx| SimpleTooltip::build(set_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_modal(window, cx);
                             })),
                     ),
             )
@@ -2751,7 +2943,7 @@ impl BoardView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.clear_all_filters(window, cx);
                         }))
-                        .child("Clear"),
+                        .child(self.loc().get("filter.clear").to_string()),
                 )
             })
     }
@@ -2759,6 +2951,7 @@ impl BoardView {
     fn render_conflict_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         self.external_conflict.as_ref()?;
         let t = self.theme;
+        let loc = self.loc();
         Some(
             div()
                 .w_full()
@@ -2776,7 +2969,7 @@ impl BoardView {
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(t.warning)
-                        .child("External change detected on disk while you have unsaved edits."),
+                        .child(loc.get("conflict.banner").to_string()),
                 )
                 .child(
                     div()
@@ -2799,7 +2992,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.resolve_conflict_reload(window, cx);
                                 }))
-                                .child("Reload from disk"),
+                                .child(loc.get("conflict.reload").to_string()),
                         )
                         .child(
                             div()
@@ -2815,7 +3008,7 @@ impl BoardView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.resolve_conflict_overwrite(window, cx);
                                 }))
-                                .child("Overwrite with my edits"),
+                                .child(loc.get("conflict.overwrite").to_string()),
                         ),
                 ),
         )
@@ -2839,17 +3032,26 @@ impl BoardView {
         let card_group = SharedString::from(format!("card-grp-{card_id}"));
         let can_advance = slot + 1 < STANDARD_COLUMN_COUNT;
 
-        let first_note = card
-            .raw_notes
-            .iter()
-            .map(|l| l.trim())
-            .find(|l| !l.is_empty())
-            .map(|s| s.to_string());
-        let note_lines_count = card
-            .raw_notes
-            .iter()
-            .filter(|l| !l.trim().is_empty())
-            .count();
+        let loc = self.loc();
+        let plain_notes = plain_note_lines(&card.raw_notes);
+        let first_note = plain_notes.first().cloned();
+        let note_lines_count = plain_notes.len();
+        let checklist = parse_card_checklist(&card.raw_notes);
+        let (cl_done, cl_total) = checklist_progress(&checklist);
+        let urls = extract_card_urls(&card.title, &card.raw_notes);
+        let attached_images: Vec<PathBuf> = attachments::extract_card_attachments(&card.raw_notes)
+            .into_iter()
+            .filter_map(|r| attachments::resolve_attachment_path(&r))
+            .collect();
+        let more_checklist_label = if checklist.len() > 4 {
+            let extra = (checklist.len() - 4).to_string();
+            Some(loc.fmt("board.more_checklist", &[("count", &extra)]))
+        } else {
+            None
+        };
+        let pin_tip = SharedString::from(loc.get("board.card_pin_tooltip").to_string());
+        let overdue_prefix = loc.get("board.overdue").to_string();
+        let today_prefix = loc.get("board.today").to_string();
 
         let overdue = card.is_overdue(today);
         let due_today = card.is_due_today(today);
@@ -3029,10 +3231,10 @@ impl BoardView {
                                             .child(title_str),
                                     ),
                             )
-                            // Optional detail note preview
+                            // Optional detail note preview (plain text lines only)
                             .when_some(first_note, |el, preview| {
                                 let suffix = if note_lines_count > 1 {
-                                    format!(" (+{} lines)", note_lines_count - 1)
+                                    format!(" (+{})", note_lines_count - 1)
                                 } else {
                                     String::new()
                                 };
@@ -3045,6 +3247,227 @@ impl BoardView {
                                         .text_color(t.text_muted)
                                         .overflow_hidden()
                                         .child(format!("{preview}{suffix}")),
+                                )
+                            })
+                            // Interactive sub-checklist + progress bar (e.g. 2/4)
+                            .when(!checklist.is_empty(), |el| {
+                                let ratio = if cl_total > 0 {
+                                    cl_done as f32 / cl_total as f32
+                                } else {
+                                    0.0
+                                };
+                                let all_done = cl_total > 0 && cl_done == cl_total;
+                                let shown_items: Vec<_> = checklist.into_iter().take(4).collect();
+                                el.child(
+                                    div()
+                                        .pl(px(24.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .h(px(4.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(t.bg)
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(ratio))
+                                                                .rounded(px(999.0))
+                                                                .bg(if all_done {
+                                                                    t.success
+                                                                } else {
+                                                                    t.accent
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(if all_done {
+                                                            t.success
+                                                        } else {
+                                                            t.text_secondary
+                                                        })
+                                                        .child(format!("{cl_done}/{cl_total}")),
+                                                ),
+                                        )
+                                        .children(shown_items.into_iter().map(|item| {
+                                            let line_idx = item.note_line_idx;
+                                            let sub_done = item.checked;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "subchk-{card_id}-{line_idx}"
+                                                )))
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(6.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.selected_col = slot;
+                                                    this.selected_card_id = Some(card_id);
+                                                    this.mutate_board(None, cx, |doc, _| {
+                                                        doc.toggle_subtask(card_id, line_idx)
+                                                    });
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .mt(px(2.0))
+                                                        .w(px(13.0))
+                                                        .h(px(13.0))
+                                                        .rounded(px(3.0))
+                                                        .border_1()
+                                                        .border_color(if sub_done {
+                                                            t.success
+                                                        } else {
+                                                            t.border_subtle
+                                                        })
+                                                        .bg(if sub_done {
+                                                            t.success_bg
+                                                        } else {
+                                                            t.bg
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(9.0))
+                                                        .text_color(t.success)
+                                                        .child(if sub_done { "✓" } else { "" }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.0))
+                                                        .line_height(px(15.0))
+                                                        .text_color(if sub_done {
+                                                            t.text_muted
+                                                        } else {
+                                                            t.text_secondary
+                                                        })
+                                                        .when(sub_done, |el| el.line_through())
+                                                        .child(item.text),
+                                                )
+                                        }))
+                                        .when_some(more_checklist_label, |el, extra_txt| {
+                                            el.child(
+                                                div()
+                                                    .pl(px(19.0))
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_muted)
+                                                    .child(extra_txt),
+                                            )
+                                        }),
+                                )
+                            })
+                            // Safe clickable http:// / https:// URL chips
+                            .when(!urls.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pl(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(4.0))
+                                        .children(urls.into_iter().take(3).enumerate().map(
+                                            |(ui, u)| {
+                                                let target_url = u.url.clone();
+                                                let tip = SharedString::from(u.url);
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "curl-{card_id}-{ui}"
+                                                    )))
+                                                    .flex_shrink_0()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(t.accent_soft)
+                                                    .border_1()
+                                                    .border_color(t.accent_border)
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.accent)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .hover(move |s| {
+                                                        s.bg(t.accent).text_color(t.accent_text)
+                                                    })
+                                                    .tooltip(move |_, cx| {
+                                                        SimpleTooltip::build(tip.clone(), t, cx)
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Err(err) =
+                                                            updater::open_url_in_browser(&target_url)
+                                                        {
+                                                            this.show_toast(err, cx);
+                                                        }
+                                                    }))
+                                                    .child(format!("🔗 {}", u.label))
+                                            },
+                                        )),
+                                )
+                            })
+                            // Attached image thumbnail preview
+                            .when(!attached_images.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pl(px(24.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .children(
+                                            attached_images.into_iter().take(2).enumerate().map(
+                                                |(ii, path)| {
+                                                    let open_path = path.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "cimg-{card_id}-{ii}"
+                                                        )))
+                                                        .w_full()
+                                                        .rounded(px(6.0))
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Err(err) =
+                                                                    open_in_default_editor(&open_path)
+                                                                {
+                                                                    this.show_toast(err, cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            img(path)
+                                                                .w_full()
+                                                                .h(px(92.0))
+                                                                .object_fit(ObjectFit::Cover),
+                                                        )
+                                                },
+                                            ),
+                                        ),
                                 )
                             })
                             // Metadata badges (priority, due date, tags)
@@ -3077,9 +3500,9 @@ impl BoardView {
                                         })
                                         .when_some(due_str, |row, d| {
                                             let (fg, bg, prefix) = if overdue {
-                                                (t.danger, t.danger_bg, "Overdue ")
+                                                (t.danger, t.danger_bg, overdue_prefix.as_str())
                                             } else if due_today {
-                                                (t.warning, t.warning_bg, "Today ")
+                                                (t.warning, t.warning_bg, today_prefix.as_str())
                                             } else {
                                                 (t.text_secondary, t.card_elevated, "")
                                             };
@@ -3151,6 +3574,34 @@ impl BoardView {
                             .shadow_xs()
                             .opacity(0.0)
                             .group_hover(card_group, |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("qact-pin-{card_id}")))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_secondary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.accent_soft).text_color(t.accent))
+                                    .tooltip(move |_, cx| {
+                                        SimpleTooltip::build(pin_tip.clone(), t, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.is_modal_blocking() {
+                                            return;
+                                        }
+                                        this.enter_mini_sticky(card_id, window, cx);
+                                    }))
+                                    .child("📌"),
+                            )
                             .when(can_advance, |el| {
                                 let dst_slot = slot + 1;
                                 el.child(
@@ -3448,6 +3899,7 @@ impl BoardView {
                     }))
                     .children(cards_rendered)
                     .when(total_in_col == 0, |el| {
+                        let drop_label = self.loc().get("board.drop_here").to_string();
                         el.child(
                             div()
                                 .w_full()
@@ -3460,10 +3912,13 @@ impl BoardView {
                                 .justify_center()
                                 .text_size(px(11.5))
                                 .text_color(t.text_muted)
-                                .child("Drop card here"),
+                                .child(drop_label),
                         )
                     })
                     .when(total_in_col > 0 && shown_count == 0, |el| {
+                        let loc = self.loc();
+                        let no_match = loc.get("filter.no_matching").to_string();
+                        let clear_lbl = loc.get("filter.clear_filters").to_string();
                         el.child(
                             div()
                                 .w_full()
@@ -3481,7 +3936,7 @@ impl BoardView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_muted)
-                                        .child("No matching cards"),
+                                        .child(no_match),
                                 )
                                 .child(
                                     div()
@@ -3501,7 +3956,7 @@ impl BoardView {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clear_all_filters(window, cx);
                                         }))
-                                        .child("Clear filters"),
+                                        .child(clear_lbl),
                                 ),
                         )
                     }),
@@ -3514,6 +3969,7 @@ impl BoardView {
                     .border_t_1()
                     .border_color(t.border)
                     .child(if let Some(inp) = adding_card_input {
+                        let loc = self.loc();
                         div()
                             .flex()
                             .flex_col()
@@ -3546,7 +4002,7 @@ impl BoardView {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.commit_inline_input(window, cx);
                                                     }))
-                                                    .child("Add"),
+                                                    .child(loc.get("board.add_ok").to_string()),
                                             )
                                             .child(
                                                 div()
@@ -3562,18 +4018,19 @@ impl BoardView {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.cancel_inline_input(window, cx);
                                                     }))
-                                                    .child("Cancel"),
+                                                    .child(loc.get("board.cancel").to_string()),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(t.text_muted)
-                                            .child("Shift+Enter: next"),
+                                            .child(loc.get("board.shift_enter_next").to_string()),
                                     ),
                             )
                             .into_any_element()
                     } else {
+                        let add_lbl = self.loc().get("board.add_card").to_string();
                         div()
                             .id(SharedString::from(format!("btn-add-card-{slot}")))
                             .w_full()
@@ -3587,7 +4044,7 @@ impl BoardView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_add_card(slot, window, cx);
                             }))
-                            .child("+ Add card")
+                            .child(add_lbl)
                             .into_any_element()
                     }),
             )
@@ -3849,27 +4306,59 @@ impl BoardView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .text_size(px(14.5))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(t.text_primary)
-                                        .child("Edit Card"),
+                                        .child(self.loc().get("drawer.title").to_string()),
                                 )
                                 .child(
                                     div()
-                                        .id("btn-drawer-close")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .text_size(px(12.0))
-                                        .text_color(t.text_muted)
-                                        .cursor(CursorStyle::PointingHand)
-                                        .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.close_card_editor(window, cx);
-                                        }))
-                                        .child("Esc"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("btn-drawer-pin-sticky")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.accent_soft)
+                                                .border_1()
+                                                .border_color(t.accent_border)
+                                                .text_size(px(11.0))
+                                                .text_color(t.accent)
+                                                .cursor(CursorStyle::PointingHand)
+                                                .hover(move |s| {
+                                                    s.bg(t.accent).text_color(t.accent_text)
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.enter_mini_sticky(card_id, window, cx);
+                                                }))
+                                                .child(format!(
+                                                    "📌 {}",
+                                                    self.loc().get("drawer.pin_sticky")
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-drawer-close")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .text_size(px(12.0))
+                                                .text_color(t.text_muted)
+                                                .cursor(CursorStyle::PointingHand)
+                                                .hover(move |s| {
+                                                    s.bg(t.card_bg).text_color(t.text_primary)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_card_editor(window, cx);
+                                                }))
+                                                .child("Esc"),
+                                        ),
                                 ),
                         )
                         // Scrollable form body so footer stays reachable even at 760x480
@@ -4171,7 +4660,7 @@ impl BoardView {
                                 )
                                 .child(ed.due_input.clone()),
                         )
-                        // Notes (multi-line TextArea)
+                        // Notes (multi-line TextArea + image attach/paste)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -4183,13 +4672,72 @@ impl BoardView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(6.0))
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(t.text_muted)
-                                                .child("Detail Notes"),
+                                                .child(
+                                                    self.loc().get("drawer.field_notes").to_string(),
+                                                ),
                                         )
-                                        .child(self.kbd_hint("Ctrl+Enter")),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .id("btn-drawer-attach-img")
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.card_bg)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_secondary)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(move |s| {
+                                                            s.bg(t.card_hover)
+                                                                .border_color(t.accent)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.drawer_attach_image_dialog(cx);
+                                                        }))
+                                                        .child(
+                                                            self.loc()
+                                                                .get("drawer.attach_image")
+                                                                .to_string(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-drawer-paste-img")
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.card_bg)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_secondary)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(move |s| {
+                                                            s.bg(t.card_hover)
+                                                                .border_color(t.accent)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.drawer_paste_clipboard_image(cx);
+                                                        }))
+                                                        .child(
+                                                            self.loc()
+                                                                .get("drawer.paste_image")
+                                                                .to_string(),
+                                                        ),
+                                                ),
+                                        ),
                                 )
                                 .child(ed.notes_area.clone()),
                         )
@@ -4387,6 +4935,10 @@ impl BoardView {
             ("Ctrl+Delete", "Delete card (undoable)"),
         ];
         let board_app = [
+            ("Ctrl+K", "Command Palette (JA / EN search)"),
+            ("Ctrl+Alt+B / Ctrl+Shift+B", "Quick Capture → Inbox"),
+            ("Ctrl+Shift+P", "Toggle Pin Mini Sticky (Topmost)"),
+            ("Ctrl+,", "Open Settings (Hotkey / SendTo / Lang)"),
             ("/  or  Ctrl+F", "Focus search bar"),
             ("1 / 2 / 3 / 0", "Filter !high / !med / !low / All"),
             ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
@@ -4449,13 +5001,13 @@ impl BoardView {
                                                 .text_size(px(14.5))
                                                 .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(t.text_primary)
-                                                .child("Keyboard Shortcuts"),
+                                                .child(self.loc().get("help.title").to_string()),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.0))
                                                 .text_color(t.text_muted)
-                                                .child("100% keyboard-driven workflow"),
+                                                .child(self.loc().get("help.subtitle").to_string()),
                                         ),
                                 )
                                 .child(
@@ -5142,16 +5694,21 @@ impl BoardView {
                     .map(|rel| format!("~\\{}", rel.display()))
             })
             .unwrap_or_else(|| self.board_path.to_string_lossy().to_string());
+        let loc = self.loc();
         let watch_text = if self.watcher_active {
-            "● Watching"
+            loc.get("status.watching").to_string()
         } else {
-            "○ Manual"
+            loc.get("status.manual").to_string()
         };
         let watch_color = if self.watcher_active {
             t.success
         } else {
             t.text_muted
         };
+        let undo_lbl = loc.get("status.undo").to_string();
+        let redo_lbl = loc.get("status.redo").to_string();
+        let editor_lbl = loc.get("toolbar.editor").to_string();
+        let shortcuts_lbl = loc.get("status.shortcuts").to_string();
 
         div()
             .w_full()
@@ -5215,7 +5772,7 @@ impl BoardView {
                                     this.undo(cx);
                                 }
                             }))
-                            .child("Undo"),
+                            .child(undo_lbl),
                     )
                     .child(
                         div()
@@ -5242,7 +5799,22 @@ impl BoardView {
                                     this.redo(cx);
                                 }
                             }))
-                            .child("Redo"),
+                            .child(redo_lbl),
+                    )
+                    .child(
+                        div()
+                            .id("btn-status-editor")
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_color(t.text_muted)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_in_external_editor(cx);
+                            }))
+                            .child(editor_lbl),
                     )
                     .child(
                         div()
@@ -5327,7 +5899,7 @@ impl BoardView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_help(window, cx);
                             }))
-                            .child("? Shortcuts (F1)"),
+                            .child(shortcuts_lbl),
                     )
                     .child(div().flex_shrink_0().text_color(watch_color).child(watch_text)),
             )
@@ -5337,6 +5909,30 @@ impl BoardView {
 impl Render for BoardView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let font = self.settings.language.font_family();
+
+        if let Some(sticky_card_id) = self.mini_sticky_card_id {
+            return div()
+                .id("board-root")
+                .key_context("BoardDesk")
+                .track_focus(&self.focus_handle(cx))
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(t.bg)
+                .text_color(t.text_primary)
+                .font_family(font)
+                .on_action(cx.listener(Self::on_toggle_command_palette))
+                .on_action(cx.listener(Self::on_open_quick_capture))
+                .on_action(cx.listener(Self::on_toggle_mini_sticky))
+                .on_action(cx.listener(Self::on_toggle_theme))
+                .on_action(cx.listener(Self::on_close_overlay))
+                .child(self.render_mini_sticky_view(sticky_card_id, cx))
+                .children(self.render_palette_overlay(cx))
+                .into_any_element();
+        }
+
         let search_lower = self.search_input.read(cx).text().trim().to_lowercase();
         let today = Local::now().date_naive();
         let slots = self.doc.standard_column_slots();
@@ -5356,7 +5952,10 @@ impl Render for BoardView {
             .flex_col()
             .bg(t.bg)
             .text_color(t.text_primary)
-            .font_family("Segoe UI")
+            .font_family(font)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.handle_external_file_drop(paths.paths().to_vec(), cx);
+            }))
             .on_action(cx.listener(Self::on_nav_left))
             .on_action(cx.listener(Self::on_nav_right))
             .on_action(cx.listener(Self::on_nav_up))
@@ -5391,6 +5990,10 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_select_tab_9))
             .on_action(cx.listener(Self::on_open_external_editor))
             .on_action(cx.listener(Self::on_toggle_theme))
+            .on_action(cx.listener(Self::on_toggle_command_palette))
+            .on_action(cx.listener(Self::on_open_quick_capture))
+            .on_action(cx.listener(Self::on_toggle_mini_sticky))
+            .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -5398,7 +6001,7 @@ impl Render for BoardView {
             .child(self.render_header(cx))
             .child(self.render_filter_bar(cx))
             .children(self.render_conflict_banner(cx))
-            // Clean 3-column equal-width Kanban canvas (zero horizontal clipping/scrollbar)
+            // Main workspace: optional 3-second empty-board onboarding + 3-column Kanban canvas
             .child(
                 div()
                     .id("board-canvas")
@@ -5408,15 +6011,29 @@ impl Render for BoardView {
                     .overflow_hidden()
                     .p(px(12.0))
                     .flex()
-                    .items_stretch()
-                    .gap(px(12.0))
-                    .children(columns),
+                    .flex_col()
+                    .gap(px(10.0))
+                    .children(self.render_empty_onboarding(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .gap(px(12.0))
+                            .children(columns),
+                    ),
             )
             .child(self.render_status_bar(cx))
             .children(self.render_card_drawer(cx))
             .children(self.render_new_project_modal(cx))
             .children(self.render_help_overlay(cx))
             .children(self.render_update_modal(cx))
+            .children(self.render_settings_modal(cx))
+            .children(self.render_quick_capture_modal(cx))
+            .children(self.render_palette_overlay(cx))
+            .into_any_element()
     }
 }
 
@@ -5584,7 +6201,7 @@ mod tests {
             "ctrl-o", "ctrl-n", "ctrl-w", "ctrl-tab", "ctrl-shift-tab",
             "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5",
             "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
-            "ctrl-e", "ctrl-f", "ctrl-t", "escape",
+            "ctrl-e", "ctrl-f", "ctrl-t", "ctrl-k", "ctrl-shift-b", "ctrl-shift-p", "ctrl-,", "escape",
             "tab", "shift-tab", "ctrl-enter", "shift-enter",
             "alt-0", "alt-1", "alt-2", "alt-3",
             "alt-d", "alt-t", "alt-shift-t", "ctrl-delete",

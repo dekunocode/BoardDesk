@@ -58,6 +58,8 @@ pub enum TextInputEvent {
     SubmitContinue,
     Escape,
     Changed,
+    /// Emitted when Ctrl+V is pressed while the clipboard contains no text (e.g. an image).
+    PasteNonText,
 }
 
 pub struct TextInput {
@@ -149,6 +151,11 @@ impl TextInput {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.into();
         cx.notify();
     }
 
@@ -320,9 +327,15 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|t| !t.is_empty())
+        {
             let single_line = text.replace(['\r', '\n'], " ");
             self.replace_text_in_range(None, &single_line, window, cx);
+        } else {
+            cx.emit(TextInputEvent::PasteNonText);
         }
     }
 

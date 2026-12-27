@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::HotkeyPreset;
+use crate::i18n::AppLanguage;
 use crate::ui::theme::ThemeMode;
 
 pub const MIN_WINDOW_WIDTH: f32 = 760.0;
@@ -29,6 +31,8 @@ pub struct AppSettings {
     pub open_tabs: Vec<String>,
     pub active_tab_index: usize,
     pub theme: ThemeMode,
+    pub language: AppLanguage,
+    pub quick_capture_hotkey: HotkeyPreset,
     pub done_auto_check: bool,
     pub done_collapsed: bool,
     pub window_bounds: Option<StoredWindowBounds>,
@@ -43,6 +47,8 @@ impl Default for AppSettings {
             open_tabs: Vec::new(),
             active_tab_index: 0,
             theme: ThemeMode::Dark,
+            language: AppLanguage::Auto,
+            quick_capture_hotkey: HotkeyPreset::CtrlAltB,
             done_auto_check: true,
             done_collapsed: false,
             window_bounds: None,
@@ -362,7 +368,8 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    serde_json::from_str(clean).unwrap_or_default()
 }
 
 pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
@@ -447,6 +454,8 @@ mod tests {
             ],
             active_tab_index: 1,
             theme: ThemeMode::Light,
+            language: AppLanguage::Japanese,
+            quick_capture_hotkey: HotkeyPreset::CtrlAltN,
             done_auto_check: false,
             done_collapsed: true,
             window_bounds: Some(StoredWindowBounds {
@@ -470,8 +479,17 @@ mod tests {
         assert!(loaded.open_tabs.is_empty());
         assert_eq!(loaded.active_tab_index, 0);
         assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(loaded.language, AppLanguage::Auto);
+        assert_eq!(loaded.quick_capture_hotkey, HotkeyPreset::CtrlAltB);
         assert!(loaded.auto_check_updates);
         assert_eq!(loaded.last_update_check_epoch, 0);
+
+        // UTF-8 BOM tolerance
+        let bom_json = "\u{FEFF}{\"theme\":\"dark\",\"language\":\"ja\",\"quick_capture_hotkey\":\"alt_shift_b\"}";
+        fs::write(&path, bom_json).unwrap();
+        let loaded_bom = load_settings_from(&path);
+        assert_eq!(loaded_bom.language, AppLanguage::Japanese);
+        assert_eq!(loaded_bom.quick_capture_hotkey, HotkeyPreset::AltShiftB);
 
         let _ = fs::remove_dir_all(&dir);
     }

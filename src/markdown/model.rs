@@ -266,7 +266,10 @@ pub struct Column {
 impl Column {
     pub fn is_todo_column(&self) -> bool {
         let lower = self.name.trim().to_lowercase();
-        matches!(lower.as_str(), "todo" | "to do" | "to-do" | "未着手")
+        matches!(
+            lower.as_str(),
+            "todo" | "to do" | "to-do" | "inbox" | "未着手" | "インボックス"
+        )
     }
 
     pub fn is_doing_column(&self) -> bool {

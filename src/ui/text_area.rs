@@ -124,6 +124,17 @@ impl TextArea {
         &self.content
     }
 
+    pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.content = text.into().replace("\r\n", "\n").replace('\r', "\n");
+        let len = self.content.len();
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_to_cursor = true;
+        cx.emit(TextAreaEvent::Changed);
+        cx.notify();
+    }
+
     pub fn has_marked_text(&self) -> bool {
         self.marked_range.is_some()
     }

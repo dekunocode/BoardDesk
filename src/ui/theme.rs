@@ -18,13 +18,6 @@ impl ThemeMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-        }
-    }
-
     pub fn to_theme(self) -> Theme {
         match self {
             Self::Dark => Theme::dark(),
@@ -49,6 +42,7 @@ pub struct Theme {
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_soft: Hsla,
+    pub accent_border: Hsla,
     pub accent_text: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
@@ -83,6 +77,7 @@ impl Theme {
             accent: rgb(0x38bdf8).into(),
             accent_hover: rgb(0x56ccf2).into(),
             accent_soft: rgba(0x38bdf826).into(),
+            accent_border: rgba(0x38bdf866).into(),
             accent_text: rgb(0x08131d).into(),
             text_primary: rgb(0xf1f5f9).into(),
             text_secondary: rgb(0xcbd5e1).into(),
@@ -117,6 +112,7 @@ impl Theme {
             accent: rgb(0x0284c7).into(),
             accent_hover: rgb(0x0369a1).into(),
             accent_soft: rgba(0x0284c71f).into(),
+            accent_border: rgba(0x0284c75c).into(),
             accent_text: rgb(0xffffff).into(),
             text_primary: rgb(0x0f172a).into(),
             text_secondary: rgb(0x334155).into(),

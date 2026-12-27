@@ -1,5 +1,6 @@
 pub mod model;
 pub mod parser;
+pub mod rich;
 pub mod serializer;
 
 use std::fs;
@@ -9,6 +10,10 @@ pub use model::{
     BoardDoc, Card, Column, ColumnItem, Priority, STANDARD_COLUMN_COUNT, STANDARD_COLUMN_NAMES,
 };
 pub use parser::{parse_board, parse_inline_metadata, parse_tags_field, validate_due_field};
+pub use rich::{
+    build_rich_sample_board_md, checklist_progress, extract_card_urls, parse_card_checklist,
+    plain_note_lines, toggle_card_checklist_item,
+};
 pub use serializer::{atomic_write_file, serialize_board};
 
 pub fn new_project_board_md(project_title: &str) -> String {
@@ -48,14 +53,16 @@ title: My BoardDesk
 - [x] Install BoardDesk #welcome
 ";
 
-/// Ensures `path` exists; creates parent directories and writes the sample board if missing.
+/// Ensures `path` exists; creates parent directories and writes an empty 3-column board if missing
+/// so first launch presents the 3-second onboarding view with one-click Sample Board.
 pub fn ensure_board_file(path: &Path) -> Result<String, String> {
     if path.exists() {
         return fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()));
     }
-    atomic_write_file(path, SAMPLE_BOARD_MD)?;
-    Ok(SAMPLE_BOARD_MD.to_string())
+    let empty_board = new_project_board_md("BoardDesk");
+    atomic_write_file(path, &empty_board)?;
+    Ok(empty_board)
 }
 
 impl BoardDoc {
@@ -63,6 +70,16 @@ impl BoardDoc {
         &mut self,
         col_idx: usize,
         raw_input: &str,
+        done_auto_check: bool,
+    ) -> Option<u64> {
+        self.add_card_with_notes(col_idx, raw_input, "", done_auto_check)
+    }
+
+    pub fn add_card_with_notes(
+        &mut self,
+        col_idx: usize,
+        raw_input: &str,
+        notes_text: &str,
         done_auto_check: bool,
     ) -> Option<u64> {
         let trimmed = model::sanitize_single_line(raw_input);
@@ -77,12 +94,22 @@ impl BoardDoc {
         };
         let checked = done_auto_check && self.columns[col_idx].is_done_column();
         let id = self.alloc_id();
-        let card = Card::new(id, final_title, tags, priority, due, checked);
+        let mut card = Card::new(id, final_title, tags, priority, due, checked);
+        if !notes_text.trim().is_empty() {
+            card.set_notes_text(notes_text);
+        }
 
         let col = &mut self.columns[col_idx];
         let insert_at = col.append_card_item_index();
         col.items.insert(insert_at, ColumnItem::Card(card));
         Some(id)
+    }
+
+    pub fn toggle_subtask(&mut self, card_id: u64, note_line_idx: usize) -> bool {
+        let Some(card) = self.card_by_id_mut(card_id) else {
+            return false;
+        };
+        toggle_card_checklist_item(&mut card.raw_notes, note_line_idx)
     }
 
     #[allow(clippy::too_many_arguments)]
