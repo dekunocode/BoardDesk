@@ -15,6 +15,26 @@
 
 </details>
 
+<details>
+<summary>コマンドパレット（Ctrl+K）＆ 最前面ミニ付箋モード</summary>
+
+![BoardDesk Command Palette](docs/images/boarddesk-palette.png)
+
+![BoardDesk Mini Sticky Mode](docs/images/boarddesk-sticky.png)
+
+</details>
+
+---
+
+## v0.3.0 の新機能
+
+- **グローバル 1 秒クイックキャプチャ（`Ctrl+Alt+B`）**: Windows のどのアプリからでも 1 行メモやクリップボード画像（`Ctrl+V`）を即座に Inbox（Todo）へ投入できます（設定から `Ctrl+Alt+N` / `Alt+Shift+B` / `Off` へ変更可。アプリ内は `Ctrl+Shift+B`）。
+- **自動リッチカード化（チェックリスト進捗バー・URL チップ・画像サムネ）**: カード内メモに `- [ ]` / `- [x]` を書くと進捗バー付きチェックリスト、`http://` / `https://` URL を書くとクリック可能な URL チップ、画像添付（`![alt](attachments/...)`）があるとサムネイルプレビューとして自動表示します。
+- **最前面ミニ付箋モード（`Ctrl+Shift+P` / 📌）**: 選んだ 1 枚のカードだけをコンパクトな常時最前面（Always-on-Top）ウィンドウで表示できます。付箋上からチェック切替・`完了 → Done`・編集・通常ボード復帰が可能です。
+- **コマンドパレット（`Ctrl+K`）**: 日本語 / 英語のインクリメンタル検索で、クイックキャプチャ・ミニ付箋・テーマ切替・言語切替（JA / EN / 简体中文）・SendTo 登録・設定などの主要コマンドを即座に実行できます。
+- **Explorer「送る（SendTo）」登録 / 解除**: 設定モーダルまたはコマンドパレットから右クリックメニュー「送る → BoardDesk」をワンクリックで登録・解除でき、画像やテキストファイルをそのままカード化できます。
+- **初回サンプルボード試用**: 空のボードを起動すると、ワンクリック「サンプルボードで試す」ボタンからチェックリスト・URL チップ・モック画像サムネ入りのサンプルボードをすぐ体験できます。
+
 ---
 
 ## 主な機能
@@ -98,6 +118,9 @@
 | `x` | Done カラムの折りたたみ（Hide Done）を切り替え |
 | `/` / `Ctrl+F` | 検索バーへフォーカス（`Enter` でフィルタ保持のまま復帰、`Esc` でクリア） |
 | `1` / `2` / `3` / `0` | 優先度クイックフィルタ（`!high` / `!med` / `!low` / All） |
+| `Ctrl+Alt+B` | グローバル クイックキャプチャ（アプリ内 `Ctrl+Shift+B`） |
+| `Ctrl+K` | コマンドパレットを開く（日/英インクリメンタル検索） |
+| `Ctrl+Shift+P` | 選択カードを最前面ミニ付箋モードでピン留め / 解除 |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+E` | 外部エディタで開く |
 | `Ctrl+T` | Dark / Light テーマ切り替え |
@@ -149,15 +172,20 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Windows x64 リリース自動ビルドワークフロー
-├── docs/images/          # README 用スクリーンショット (Dark / Light)
+├── docs/images/          # README 用スクリーンショット (Dark / Light / Palette / Sticky)
+├── locales/              # 多言語 UI 辞書 (ja.json / en.json / zh-Hans.json)
 ├── resources/            # Win32 アプリケーションアイコン・バージョン情報 (.rc / .ico)
 └── src/
     ├── main.rs           # アプリ起動・ウィンドウ設定
+    ├── attachments.rs    # クリップボード/添付画像保存 (%APPDATA%\BoardDesk\attachments\)
+    ├── hotkey.rs         # グローバルホットキー登録 (Ctrl+Alt+B 等)
+    ├── i18n.rs           # 多言語切替 (Auto / JA / EN / 简体中文)
+    ├── sendto.rs         # Explorer SendTo 登録 / 解除
     ├── settings.rs       # JSON 設定・タブ一覧・テーマ永続化
     ├── watcher.rs        # 親ディレクトリ単位のファイル監視・変更分類
     ├── win32.rs          # Win32 ウィンドウ連携
-    ├── markdown/         # ロスレス Markdown パーサ・モデル・アトミック保存
-    └── ui/               # GPUI ボード画面・テキスト入力・Dark/Light テーマ
+    ├── markdown/         # ロスレス Markdown パーサ・リッチカード解析・アトミック保存
+    └── ui/               # GPUI ボード・コマンドパレット・ミニ付箋・テーマ
 ```
 
 ---

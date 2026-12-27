@@ -15,6 +15,26 @@ Each project tab maps directly to a local `.md` file, so you can manage tasks al
 
 </details>
 
+<details>
+<summary>Command Palette (Ctrl+K) &amp; Topmost Mini Sticky Mode</summary>
+
+![BoardDesk Command Palette](docs/images/boarddesk-palette.png)
+
+![BoardDesk Mini Sticky Mode](docs/images/boarddesk-sticky.png)
+
+</details>
+
+---
+
+## What's New in v0.3.0
+
+- **Global 1-Second Quick Capture (`Ctrl+Alt+B`)**: Capture a 1-line note or clipboard image (`Ctrl+V`) straight into Inbox (Todo) from any Windows app (configurable presets: `Ctrl+Alt+N` / `Alt+Shift+B` / `Off`; in-app shortcut `Ctrl+Shift+B`).
+- **Automatic Rich Cards (Checklist Progress, URL Chips & Image Thumbnails)**: Sub-checklists (`- [ ]` / `- [x]`) render with a live progress bar, `http://` / `https://` links become clickable URL chips, and local attachments (`![alt](attachments/...)`) display inline thumbnail previews.
+- **Topmost Mini Sticky Mode (`Ctrl+Shift+P` / 📌)**: Pin a single focus card into a compact always-on-top window with checklist toggling, one-click `Complete → Done`, editing, and return to the full board.
+- **Command Palette (`Ctrl+K`)**: Bilingual (JA / EN) incremental search palette to launch Quick Capture, Mini Sticky, theme/language switches (JA / EN / 简体中文), SendTo registration, settings, and more.
+- **Explorer "Send To" Registration**: Register or unregister `Send to → BoardDesk` in one click from Settings or the Command Palette to turn images or text files directly into cards.
+- **One-Click Sample Board Onboarding**: Launching an empty board offers a "Try Sample Board" button that populates rich sample cards with a checklist, URL chip, and mockup thumbnail.
+
 ---
 
 ## Key Features
@@ -98,6 +118,9 @@ Download `boarddesk.exe` from [Releases](https://github.com/dekunocode/BoardDesk
 | `x` | Toggle Done column collapse (Hide Done) |
 | `/` / `Ctrl+F` | Focus search bar (`Enter` returns keeping filter, `Esc` clears) |
 | `1` / `2` / `3` / `0` | Quick priority filter (`!high` / `!med` / `!low` / All) |
+| `Ctrl+Alt+B` | Global Quick Capture (in-app `Ctrl+Shift+B`) |
+| `Ctrl+K` | Open Command Palette (bilingual JA / EN search) |
+| `Ctrl+Shift+P` | Toggle Mini Sticky mode (always-on-top) for selected card |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+E` | Open in external editor |
 | `Ctrl+T` | Toggle Dark / Light theme |
@@ -149,15 +172,20 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Automated Windows x64 release build workflow
-├── docs/images/          # Screenshots for README (Dark / Light)
+├── docs/images/          # Screenshots for README (Dark / Light / Palette / Sticky)
+├── locales/              # UI localization dictionaries (ja.json / en.json / zh-Hans.json)
 ├── resources/            # Win32 application icon & version info (.rc / .ico)
 └── src/
     ├── main.rs           # App startup & window setup
+    ├── attachments.rs    # Clipboard/local image storage (%APPDATA%\BoardDesk\attachments\)
+    ├── hotkey.rs         # Global hotkey registration (Ctrl+Alt+B presets)
+    ├── i18n.rs           # Language switching (Auto / JA / EN / 简体中文)
+    ├── sendto.rs         # Explorer SendTo registration / unregistration
     ├── settings.rs       # JSON settings, tab list & theme persistence
     ├── watcher.rs        # Parent-directory file watcher & change classification
     ├── win32.rs          # Win32 window integration
-    ├── markdown/         # Lossless Markdown parser, model & atomic writer
-    └── ui/               # GPUI board view, text inputs & Dark/Light theme
+    ├── markdown/         # Lossless Markdown parser, rich card helpers & atomic writer
+    └── ui/               # GPUI board view, command palette, mini sticky & themes
 ```
 
 ---

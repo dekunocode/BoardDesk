@@ -15,6 +15,26 @@
 
 </details>
 
+<details>
+<summary>命令面板（Ctrl+K）与置顶迷你便签模式</summary>
+
+![BoardDesk Command Palette](docs/images/boarddesk-palette.png)
+
+![BoardDesk Mini Sticky Mode](docs/images/boarddesk-sticky.png)
+
+</details>
+
+---
+
+## v0.3.0 新功能
+
+- **全局 1 秒快速捕获（`Ctrl+Alt+B`）**：在 Windows 任意应用中一键呼出快速捕获，将单行备忘或剪贴板图片（`Ctrl+V`）直接投入 Inbox（Todo）（设置中可切换 `Ctrl+Alt+N` / `Alt+Shift+B` / `Off`；应用内为 `Ctrl+Shift+B`）。
+- **自动富卡片渲染（子清单进度条、URL 芯片与图片缩略图）**：卡片备注中的 `- [ ]` / `- [x]` 自动渲染为带进度条的可交互清单，`http://` / `https://` 链接显示为可点击 URL 芯片，本地附件（`![alt](attachments/...)`）显示缩略图预览。
+- **置顶迷你便签模式（`Ctrl+Shift+P` / 📌）**：将选中的单张卡片固定为紧凑的始终置顶（Always-on-Top）窗口，支持直接勾选清单、一键 `Complete → Done`、编辑并返回完整看板。
+- **命令面板（`Ctrl+K`）**：支持日/英增量搜索，快速执行快速捕获、迷你便签、主题/语言切换（JA / EN / 简体中文）、SendTo 注册、设置等命令。
+- **资源管理器“发送到（SendTo）”注册 / 解除**：在设置或命令面板中一键注册/解除右键菜单“发送到 → BoardDesk”，将图片或文本文件直接导入为卡片。
+- **首次示例看板试用**：空看板启动时提供一键“试用示例看板”按钮，立即加载包含子清单、URL 芯片和示例缩略图的富卡片看板。
+
 ---
 
 ## 主要功能
@@ -98,6 +118,9 @@
 | `x` | 切换 Done 列折叠（Hide Done） |
 | `/` / `Ctrl+F` | 聚焦搜索框（`Enter` 保留筛选返回看板，`Esc` 清除） |
 | `1` / `2` / `3` / `0` | 优先级快速筛选（`!high` / `!med` / `!low` / All） |
+| `Ctrl+Alt+B` | 全局快速捕获（应用内 `Ctrl+Shift+B`） |
+| `Ctrl+K` | 打开命令面板（日/英增量搜索） |
+| `Ctrl+Shift+P` | 切换选中卡片的置顶迷你便签模式 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
 | `Ctrl+E` | 在外部编辑器中打开 |
 | `Ctrl+T` | 切换 Dark / Light 主题 |
@@ -149,15 +172,20 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Windows x64 发布自动构建工作流
-├── docs/images/          # README 截图 (Dark / Light)
+├── docs/images/          # README 截图 (Dark / Light / Palette / Sticky)
+├── locales/              # 多语言界面词典 (ja.json / en.json / zh-Hans.json)
 ├── resources/            # Win32 应用图标与版本信息 (.rc / .ico)
 └── src/
     ├── main.rs           # 应用启动与窗口配置
+    ├── attachments.rs    # 剪贴板/本地图片保存 (%APPDATA%\BoardDesk\attachments\)
+    ├── hotkey.rs         # 全局快捷键注册 (Ctrl+Alt+B 预设)
+    ├── i18n.rs           # 多语言切换 (Auto / JA / EN / 简体中文)
+    ├── sendto.rs         # 资源管理器 SendTo 注册 / 解除
     ├── settings.rs       # JSON 配置、标签页列表与主题持久化
     ├── watcher.rs        # 父目录文件监控与变更分类
     ├── win32.rs          # Win32 窗口集成
-    ├── markdown/         # 无损 Markdown 解析器、数据模型与原子写入
-    └── ui/               # GPUI 看板视图、文本输入与 Dark/Light 主题
+    ├── markdown/         # 无损 Markdown 解析器、富卡片解析与原子写入
+    └── ui/               # GPUI 看板视图、命令面板、迷你便签与主题
 ```
 
 ---
