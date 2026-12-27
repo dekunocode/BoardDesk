@@ -7,6 +7,9 @@ license = "MIT"
 description = "Ultra-lightweight local Markdown-backed Kanban board built with Rust and GPUI"
 readme = "README.md"
 
+[features]
+offline = []
+
 [dependencies]
 async-channel = "2.5"
 chrono = "0.4"

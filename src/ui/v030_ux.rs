@@ -32,6 +32,7 @@ use crate::ui::command_palette::{
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::ThemeMode;
+#[cfg(not(feature = "offline"))]
 use crate::updater;
 use crate::win32::{self, ClipboardPaste};
 
@@ -54,6 +55,7 @@ pub(super) enum PaletteAction {
     SetLanguage(AppLanguage),
     ToggleSendTo,
     OpenSettings,
+    #[cfg(not(feature = "offline"))]
     CheckUpdates,
     ToggleHelp,
 }
@@ -364,7 +366,10 @@ impl BoardView {
         }
         self.settings_modal_open = false;
         self.show_help = false;
-        self.update_modal_open = false;
+        #[cfg(not(feature = "offline"))]
+        {
+            self.update_modal_open = false;
+        }
         self.new_project_modal = None;
         self.inline_mode = InlineInputMode::None;
         if self.mini_sticky_card_id.is_some() {
@@ -636,7 +641,10 @@ impl BoardView {
         self.quick_capture = None;
         self.settings_modal_open = false;
         self.show_help = false;
-        self.update_modal_open = false;
+        #[cfg(not(feature = "offline"))]
+        {
+            self.update_modal_open = false;
+        }
         self.new_project_modal = None;
         self.inline_mode = InlineInputMode::None;
 
@@ -728,7 +736,10 @@ impl BoardView {
         self.palette.open = false;
         self.quick_capture = None;
         self.show_help = false;
-        self.update_modal_open = false;
+        #[cfg(not(feature = "offline"))]
+        {
+            self.update_modal_open = false;
+        }
         self.new_project_modal = None;
         self.sendto_registered = sendto::is_registered();
         self.settings_modal_open = true;
@@ -756,7 +767,10 @@ impl BoardView {
         self.quick_capture = None;
         self.settings_modal_open = false;
         self.show_help = false;
-        self.update_modal_open = false;
+        #[cfg(not(feature = "offline"))]
+        {
+            self.update_modal_open = false;
+        }
         self.new_project_modal = None;
         self.inline_mode = InlineInputMode::None;
         self.sendto_registered = sendto::is_registered();
@@ -896,6 +910,7 @@ impl BoardView {
                 keywords: "done collapse hide show fold 完了 折りたたみ 隠す".into(),
                 enabled: !is_sticky,
             },
+            #[cfg(not(feature = "offline"))]
             PaletteItem {
                 action: PaletteAction::CheckUpdates,
                 title: loc.get("palette.cmd.check_updates").into(),
@@ -935,6 +950,7 @@ impl BoardView {
             PaletteAction::SetLanguage(lang) => self.set_language(lang, cx),
             PaletteAction::ToggleSendTo => self.toggle_sendto_registration(cx),
             PaletteAction::OpenSettings => self.open_settings_modal(window, cx),
+            #[cfg(not(feature = "offline"))]
             PaletteAction::CheckUpdates => {
                 if self.mini_sticky_card_id.is_some() {
                     self.exit_mini_sticky(window, cx);
@@ -1777,9 +1793,11 @@ impl BoardView {
                                             SimpleTooltip::build(tip.clone(), t, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) =
-                                                updater::open_url_in_browser(&target_url)
-                                            {
+                                            #[cfg(not(feature = "offline"))]
+                                            let res = updater::open_url_in_browser(&target_url);
+                                            #[cfg(feature = "offline")]
+                                            let res = win32::open_url_in_browser(&target_url);
+                                            if let Err(err) = res {
                                                 this.show_toast(err, cx);
                                             }
                                         }))
@@ -2310,60 +2328,69 @@ impl BoardView {
                                         ),
                                 )
                                 // 5) Updates
-                                .child(
-                                    div()
-                                        .p(px(10.0))
-                                        .rounded(px(8.0))
-                                        .bg(t.card_bg)
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(10.0))
-                                        .child(
+                                .when(cfg!(not(feature = "offline")), |el| {
+                                    #[cfg(not(feature = "offline"))]
+                                    {
+                                        el.child(
                                             div()
-                                                .text_size(px(12.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(t.text_primary)
-                                                .child(format!(
-                                                    "{} (v{})",
-                                                    loc.get("settings.updates_title"),
-                                                    updater::CURRENT_VERSION
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-settings-check-updates")
-                                                .flex_shrink_0()
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(t.bg)
+                                                .p(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(t.card_bg)
                                                 .border_1()
-                                                .border_color(t.border_subtle)
-                                                .text_size(px(11.5))
-                                                .text_color(t.text_primary)
-                                                .cursor(CursorStyle::PointingHand)
-                                                .hover(move |s| {
-                                                    s.bg(t.card_hover).border_color(t.accent)
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.settings_modal_open = false;
-                                                    let should_check =
-                                                        this.update_available.is_none();
-                                                    this.open_update_modal(
-                                                        should_check,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(10.0))
                                                 .child(
-                                                    loc.get("settings.check_updates_btn")
-                                                        .to_string(),
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(t.text_primary)
+                                                        .child(format!(
+                                                            "{} (v{})",
+                                                            loc.get("settings.updates_title"),
+                                                            updater::CURRENT_VERSION
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-settings-check-updates")
+                                                        .flex_shrink_0()
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.bg)
+                                                        .border_1()
+                                                        .border_color(t.border_subtle)
+                                                        .text_size(px(11.5))
+                                                        .text_color(t.text_primary)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(move |s| {
+                                                            s.bg(t.card_hover).border_color(t.accent)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.settings_modal_open = false;
+                                                            let should_check =
+                                                                this.update_available.is_none();
+                                                            this.open_update_modal(
+                                                                should_check,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(
+                                                            loc.get("settings.check_updates_btn")
+                                                                .to_string(),
+                                                        ),
                                                 ),
-                                        ),
-                                ),
+                                        )
+                                    }
+                                    #[cfg(feature = "offline")]
+                                    {
+                                        el
+                                    }
+                                }),
                         ),
                 ),
         )

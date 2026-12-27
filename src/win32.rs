@@ -324,6 +324,61 @@ pub fn open_in_default_editor(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "offline")]
+/// Opens an `https://` or `http://` URL in the user's default browser.
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("Only https:// or http:// URLs can be opened.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        fn to_wide_null(s: &OsStr) -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let op = to_wide_null(OsStr::new("open"));
+        let target = to_wide_null(OsStr::new(url));
+        let res = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res <= 32 {
+            return Err(format!("Failed to open browser (code {res})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+}
+
 pub enum ClipboardPaste {
     Files(Vec<PathBuf>),
     ImagePng(Vec<u8>),

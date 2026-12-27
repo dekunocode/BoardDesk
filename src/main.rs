@@ -7,6 +7,7 @@ mod markdown;
 mod sendto;
 mod settings;
 mod ui;
+#[cfg(not(feature = "offline"))]
 mod updater;
 mod watcher;
 mod win32;
@@ -45,6 +46,7 @@ pub(crate) fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
 }
 
 fn main() {
+    #[cfg(not(feature = "offline"))]
     updater::cleanup_old_binary();
     let cli_paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)

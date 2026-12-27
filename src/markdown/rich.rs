@@ -317,6 +317,15 @@ pub fn build_rich_sample_board_md(sample_image_rel: Option<&str>, is_japanese: b
         .map(|rel| format!("  ![UI Mockup]({rel})\n"))
         .unwrap_or_default();
 
+    #[cfg(not(feature = "offline"))]
+    const SAMPLE_DOCS_URL: &str = "https://github.com/dekunocode/BoardDesk";
+    #[cfg(feature = "offline")]
+    const SAMPLE_DOCS_URL: &str = "https://example.com/boarddesk";
+    #[cfg(not(feature = "offline"))]
+    const SAMPLE_SITE_URL: &str = "https://inakabito.net/apps/boarddesk/";
+    #[cfg(feature = "offline")]
+    const SAMPLE_SITE_URL: &str = "https://example.com/docs/";
+
     if is_japanese {
         format!(
             "\
@@ -333,10 +342,10 @@ title: BoardDesk サンプルボード
   - [x] URL リンクと添付画像をチェック
   - [ ] ミニ付箋で最前面ピン留めを試す
   - [ ] Ctrl+K コマンドパレットを開く
-  [BoardDesk ドキュメント](https://github.com/dekunocode/BoardDesk)
+  [BoardDesk ドキュメント]({SAMPLE_DOCS_URL})
 {img_note}- [ ] クイックキャプチャでメモを素早く投入 #tips !med
   Ctrl+Alt+B またはヘッダーの ⚡ ボタンから 1 秒でカード追加できます。
-  https://inakabito.net/apps/boarddesk/
+  {SAMPLE_SITE_URL}
 
 ## Doing
 
@@ -367,10 +376,10 @@ title: BoardDesk Sample Board
   - [x] Try clickable URL chips & sub-checklist
   - [ ] Pin a focus card as Mini Sticky
   - [ ] Open Ctrl+K Command Palette
-  [BoardDesk Docs](https://github.com/dekunocode/BoardDesk)
+  [BoardDesk Docs]({SAMPLE_DOCS_URL})
 {img_note}- [ ] Capture quick ideas into Inbox #tips !med
   Press Ctrl+Alt+B or click ⚡ to capture a note or clipboard image in 1 second.
-  https://inakabito.net/apps/boarddesk/
+  {SAMPLE_SITE_URL}
 
 ## Doing
 
@@ -452,6 +461,9 @@ mod tests {
         assert_eq!(checklist_progress(&checklist), (2, 4));
         let urls = extract_card_urls(&first.title, &first.raw_notes);
         assert_eq!(urls.len(), 1);
+        #[cfg(not(feature = "offline"))]
         assert_eq!(urls[0].url, "https://github.com/dekunocode/BoardDesk");
+        #[cfg(feature = "offline")]
+        assert_eq!(urls[0].url, "https://example.com/boarddesk");
     }
 }

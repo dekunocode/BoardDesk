@@ -29,6 +29,7 @@ use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
 use crate::ui::v030_ux::QuickCaptureState;
+#[cfg(not(feature = "offline"))]
 use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::watcher::{BoardWatcher, ExternalChangeAction, classify_disk_change};
 use crate::win32::{self, HwndHandle, WinRect, extract_hwnd, open_in_default_editor};
@@ -381,6 +382,7 @@ pub(super) enum InlineInputMode {
     },
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 pub(super) enum UpdateUiState {
     Idle,
@@ -439,9 +441,13 @@ pub struct BoardView {
     pub(super) saved_normal_bounds: Option<StoredWindowBounds>,
 
     // Self-updater
+    #[cfg(not(feature = "offline"))]
     pub(super) update_available: Option<UpdateInfo>,
+    #[cfg(not(feature = "offline"))]
     pub(super) update_modal_open: bool,
+    #[cfg(not(feature = "offline"))]
     pub(super) update_busy: bool,
+    #[cfg(not(feature = "offline"))]
     pub(super) update_state: UpdateUiState,
 
     // Watcher & conflict guard
@@ -580,9 +586,13 @@ impl BoardView {
             mini_sticky_card_id: None,
             saved_normal_win_rect: None,
             saved_normal_bounds: None,
+            #[cfg(not(feature = "offline"))]
             update_available: None,
+            #[cfg(not(feature = "offline"))]
             update_modal_open: false,
+            #[cfg(not(feature = "offline"))]
             update_busy: false,
+            #[cfg(not(feature = "offline"))]
             update_state: UpdateUiState::Idle,
             _watcher: None,
             _watcher_task: None,
@@ -598,6 +608,7 @@ impl BoardView {
         if !cli_paths.is_empty() {
             view.ingest_external_files(cli_paths, cx);
         }
+        #[cfg(not(feature = "offline"))]
         if updater::should_auto_check(
             view.settings.auto_check_updates,
             view.settings.last_update_check_epoch,
@@ -636,18 +647,30 @@ impl BoardView {
         save_settings(&self.settings);
     }
 
+    fn is_update_modal_open(&self) -> bool {
+        #[cfg(not(feature = "offline"))]
+        {
+            self.update_modal_open
+        }
+        #[cfg(feature = "offline")]
+        {
+            false
+        }
+    }
+
     fn is_modal_blocking(&self) -> bool {
         self.is_dialog_open
             || self.editor.is_some()
             || self.show_help
             || self.new_project_modal.is_some()
-            || self.update_modal_open
+            || self.is_update_modal_open()
             || self.palette.open
             || self.quick_capture.is_some()
             || self.settings_modal_open
             || self.mini_sticky_card_id.is_some()
     }
 
+    #[cfg(not(feature = "offline"))]
     fn is_update_in_progress(&self) -> bool {
         matches!(
             self.update_state,
@@ -657,6 +680,7 @@ impl BoardView {
         )
     }
 
+    #[cfg(not(feature = "offline"))]
     pub(super) fn open_update_modal(
         &mut self,
         trigger_check: bool,
@@ -684,6 +708,7 @@ impl BoardView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_update_in_progress() {
             return;
@@ -693,18 +718,21 @@ impl BoardView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
         self.settings.auto_check_updates = !self.settings.auto_check_updates;
         save_settings(&self.settings);
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn open_update_fallback_page(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = updater::open_fallback_url() {
             self.show_toast(err, cx);
         }
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.update_busy {
             return;
@@ -770,6 +798,7 @@ impl BoardView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_busy {
             return;
@@ -1135,7 +1164,7 @@ impl BoardView {
             || self.is_dialog_open
             || self.show_help
             || self.new_project_modal.is_some()
-            || self.update_modal_open
+            || self.is_update_modal_open()
         {
             return;
         }
@@ -1237,7 +1266,7 @@ impl BoardView {
             || self.is_dialog_open
             || self.show_help
             || self.new_project_modal.is_some()
-            || self.update_modal_open
+            || self.is_update_modal_open()
         {
             return;
         }
@@ -1639,7 +1668,7 @@ impl BoardView {
     // --- Card Detail Drawer ---
 
     pub(super) fn open_card_editor(&mut self, card_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.new_project_modal.is_some() || self.update_modal_open {
+        if self.is_dialog_open || self.new_project_modal.is_some() || self.is_update_modal_open() {
             return;
         }
         let Some((col_idx, _, card)) = self.doc.find_card(card_id) else {
@@ -1952,7 +1981,7 @@ impl BoardView {
         if self.editor.is_some()
             || self.is_dialog_open
             || self.new_project_modal.is_some()
-            || self.update_modal_open
+            || self.is_update_modal_open()
         {
             return;
         }
@@ -2328,7 +2357,8 @@ impl BoardView {
             self.close_quick_capture(window, cx);
         } else if self.settings_modal_open {
             self.close_settings_modal(window, cx);
-        } else if self.update_modal_open {
+        } else if self.is_update_modal_open() {
+            #[cfg(not(feature = "offline"))]
             self.close_update_modal(window, cx);
         } else if self.new_project_modal.is_some() {
             self.close_new_project_modal(window, cx);
@@ -2566,34 +2596,43 @@ impl BoardView {
                             .text_color(t.text_primary)
                             .child("BoardDesk"),
                     )
-                    .when_some(self.update_available.clone(), |el, info| {
-                        let tooltip_text = SharedString::from(format!(
-                            "Update available: v{}",
-                            info.version
-                        ));
-                        el.child(
-                            div()
-                                .id("btn-update-badge")
-                                .flex_shrink_0()
-                                .px(px(6.5))
-                                .py(px(1.5))
-                                .rounded(px(999.0))
-                                .bg(t.accent_soft)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_size(px(10.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.accent)
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(move |s| s.bg(t.accent).text_color(t.accent_text))
-                                .tooltip(move |_, cx| {
-                                    SimpleTooltip::build(tooltip_text.clone(), t, cx)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_update_modal(false, window, cx);
-                                }))
-                                .child(format!("↑ v{}", info.version)),
-                        )
+                    .when(cfg!(not(feature = "offline")), |el| {
+                        #[cfg(not(feature = "offline"))]
+                        {
+                            el.when_some(self.update_available.clone(), |el, info| {
+                                let tooltip_text = SharedString::from(format!(
+                                    "Update available: v{}",
+                                    info.version
+                                ));
+                                el.child(
+                                    div()
+                                        .id("btn-update-badge")
+                                        .flex_shrink_0()
+                                        .px(px(6.5))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
+                                        .bg(t.accent_soft)
+                                        .border_1()
+                                        .border_color(t.accent)
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(t.accent).text_color(t.accent_text))
+                                        .tooltip(move |_, cx| {
+                                            SimpleTooltip::build(tooltip_text.clone(), t, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_update_modal(false, window, cx);
+                                        }))
+                                        .child(format!("↑ v{}", info.version)),
+                                )
+                            })
+                        }
+                        #[cfg(feature = "offline")]
+                        {
+                            el
+                        }
                     })
                     .child(
                         div()
@@ -3412,9 +3451,11 @@ impl BoardView {
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        if let Err(err) =
-                                                            updater::open_url_in_browser(&target_url)
-                                                        {
+                                                        #[cfg(not(feature = "offline"))]
+                                                        let res = updater::open_url_in_browser(&target_url);
+                                                        #[cfg(feature = "offline")]
+                                                        let res = win32::open_url_in_browser(&target_url);
+                                                        if let Err(err) = res {
                                                             this.show_toast(err, cx);
                                                         }
                                                     }))
@@ -5067,6 +5108,7 @@ impl BoardView {
         )
     }
 
+    #[cfg(not(feature = "offline"))]
     fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.update_modal_open {
             return None;
@@ -5834,57 +5876,68 @@ impl BoardView {
                             }))
                             .child(if done_sync { "Auto ✓" } else { "Auto ○" }),
                     )
-                    .child({
-                        let is_checking = self.update_busy
-                            && matches!(self.update_state, UpdateUiState::Checking);
-                        let available_ver =
-                            self.update_available.as_ref().map(|info| info.version.clone());
-                        let tooltip_text: SharedString = if is_checking {
-                            "Checking for updates...".into()
-                        } else if let Some(ver) = available_ver.as_ref() {
-                            format!("Update available: v{ver}").into()
-                        } else {
-                            "Check for updates".into()
-                        };
-                        let has_update = available_ver.is_some();
+                    .when(cfg!(not(feature = "offline")), |el| {
+                        #[cfg(not(feature = "offline"))]
+                        {
+                            el.child({
+                                let is_checking = self.update_busy
+                                    && matches!(self.update_state, UpdateUiState::Checking);
+                                let available_ver =
+                                    self.update_available.as_ref().map(|info| info.version.clone());
+                                let tooltip_text: SharedString = if is_checking {
+                                    "Checking for updates...".into()
+                                } else if let Some(ver) = available_ver.as_ref() {
+                                    format!("Update available: v{ver}").into()
+                                } else {
+                                    "Check for updates".into()
+                                };
+                                let has_update = available_ver.is_some();
 
-                        div()
-                            .id("btn-check-updates")
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .text_color(if has_update || is_checking {
-                                t.accent
-                            } else {
-                                t.text_muted
+                                div()
+                                    .id("btn-check-updates")
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .text_color(if has_update || is_checking {
+                                        t.accent
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
+                                    .tooltip(move |_, cx| {
+                                        SimpleTooltip::build(tooltip_text.clone(), t, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let should_check = this.update_available.is_none();
+                                        this.open_update_modal(should_check, window, cx);
+                                    }))
+                                    .child(div().text_size(px(12.0)).child("↻"))
+                                    .when_some(available_ver, |el, ver| {
+                                        el.child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded(px(999.0))
+                                                .bg(t.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .child(format!("v{ver}")),
+                                        )
+                                    })
                             })
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(move |s| s.bg(t.card_bg).text_color(t.text_primary))
-                            .tooltip(move |_, cx| SimpleTooltip::build(tooltip_text.clone(), t, cx))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let should_check = this.update_available.is_none();
-                                this.open_update_modal(should_check, window, cx);
-                            }))
-                            .child(div().text_size(px(12.0)).child("↻"))
-                            .when_some(available_ver, |el, ver| {
-                                el.child(
-                                    div()
-                                        .w(px(5.0))
-                                        .h(px(5.0))
-                                        .rounded(px(999.0))
-                                        .bg(t.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .child(format!("v{ver}")),
-                                )
-                            })
+                        }
+                        #[cfg(feature = "offline")]
+                        {
+                            el
+                        }
                     })
                     .child(
                         div()
@@ -6029,7 +6082,16 @@ impl Render for BoardView {
             .children(self.render_card_drawer(cx))
             .children(self.render_new_project_modal(cx))
             .children(self.render_help_overlay(cx))
-            .children(self.render_update_modal(cx))
+            .when(cfg!(not(feature = "offline")), |el| {
+                #[cfg(not(feature = "offline"))]
+                {
+                    el.children(self.render_update_modal(cx))
+                }
+                #[cfg(feature = "offline")]
+                {
+                    el
+                }
+            })
             .children(self.render_settings_modal(cx))
             .children(self.render_quick_capture_modal(cx))
             .children(self.render_palette_overlay(cx))
@@ -6037,6 +6099,7 @@ impl Render for BoardView {
     }
 }
 
+#[cfg(not(feature = "offline"))]
 fn format_bytes_mb(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 0.1 {
@@ -6046,6 +6109,7 @@ fn format_bytes_mb(bytes: u64) -> String {
     }
 }
 
+#[cfg(not(feature = "offline"))]
 fn summarize_release_notes(notes: &str) -> Option<String> {
     let lines: Vec<&str> = notes
         .lines()
@@ -6214,12 +6278,15 @@ mod tests {
         }
         assert_eq!(truncate_tab_label("WireBench", 22), "WireBench");
         assert_eq!(truncate_tab_label("日本語プロジェクト名前テスト", 5), "日本語プロ…");
-        assert_eq!(format_bytes_mb(512), "1 KB");
-        assert_eq!(format_bytes_mb(12 * 1024 * 1024), "12.0 MB");
-        assert_eq!(summarize_release_notes("  \n\n "), None);
-        assert_eq!(
-            summarize_release_notes("Line 1\n\nLine 2\nLine 3\nLine 4\nLine 5"),
-            Some("Line 1\nLine 2\nLine 3\nLine 4".to_string())
-        );
+        #[cfg(not(feature = "offline"))]
+        {
+            assert_eq!(format_bytes_mb(512), "1 KB");
+            assert_eq!(format_bytes_mb(12 * 1024 * 1024), "12.0 MB");
+            assert_eq!(summarize_release_notes("  \n\n "), None);
+            assert_eq!(
+                summarize_release_notes("Line 1\n\nLine 2\nLine 3\nLine 4\nLine 5"),
+                Some("Line 1\nLine 2\nLine 3\nLine 4".to_string())
+            );
+        }
     }
 }
